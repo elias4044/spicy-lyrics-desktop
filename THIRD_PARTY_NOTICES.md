@@ -21,7 +21,7 @@ Spicy Lyrics Mobile is licensed under the [GNU Affero General Public License, ve
 
 ## Libraries
 
-The desktop distribution bundles Kotlin, kotlinx.coroutines, Gson, OkHttp, Okio, JetBrains annotations, javax.inject, and Kuromoji under Apache-2.0. It also bundles kXML2 under its BSD-style terms, including the XML Pull API. The Java runtime is distributed with its own license notices in the runtime's `legal` directory.
+The desktop distribution bundles Kotlin, kotlinx.coroutines, Gson, OkHttp, Okio, JetBrains annotations, JetBrains Runtime API, javax.inject, Kuromoji, and Java Native Access (JNA) under Apache-2.0. It also bundles kXML2 under its BSD-style terms, including the XML Pull API. The Java runtime is distributed with its own license notices in the runtime's `legal` directory.
 ## MIT License
 
 The MIT-licensed projects above are used under these terms:

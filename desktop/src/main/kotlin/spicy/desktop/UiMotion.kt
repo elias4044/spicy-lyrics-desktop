@@ -12,6 +12,7 @@ import kotlin.math.abs
 
 internal object UiMotion {
     var reduced = false
+    var frameInterval = 17
 }
 
 internal class MotionValue(private val owner: JComponent, initial: Double = 0.0) {
@@ -20,6 +21,7 @@ internal class MotionValue(private val owner: JComponent, initial: Double = 0.0)
     private var started = 0L
     private var duration = 1
     private val frames: Timer = Timer(15) {
+        frames.delay = UiMotion.frameInterval
         owner.repaint()
         if (!owner.isShowing || UiMotion.reduced || nowMs() - started >= duration) stop()
     }
@@ -41,7 +43,10 @@ internal class MotionValue(private val owner: JComponent, initial: Double = 0.0)
         if (snap || UiMotion.reduced || !owner.isShowing || abs(from - goal) < .0001) {
             from = goal
             stop()
-        } else frames.start()
+        } else {
+            frames.delay = UiMotion.frameInterval
+            frames.start()
+        }
         owner.repaint()
     }
 

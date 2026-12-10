@@ -397,7 +397,7 @@ internal class DialogSheets(private val theme: () -> CoverTheme) {
             isUndecorated = true
             defaultCloseOperation = WindowConstants.DISPOSE_ON_CLOSE
         }
-        val chrome = WindowChrome(dialog, theme, resizable = false)
+        val chrome = WindowChrome(dialog, theme)
         var answer = -1
         styleForm(content, theme)
         val label = textLabel(title, 18, true)
@@ -431,11 +431,17 @@ internal class DialogSheets(private val theme: () -> CoverTheme) {
         val shell = object : JPanel(BorderLayout(0, 15)) {
             val reveal = RevealMotion(this)
             override fun paintChildren(graphics: Graphics) = reveal.paint(graphics) { super.paintChildren(it) }
+            override fun paintBorder(graphics: Graphics) {
+                (graphics.create() as Graphics2D).useGraphics { g ->
+                    g.quality()
+                    g.color = theme().accent.alpha(.18)
+                    g.draw(rounded(1, 1, width - 2, height - 2, WINDOW_CORNER_DIAMETER - 2))
+                }
+            }
         }
         dialog.contentPane = shell.apply {
             background = sheetColor(theme())
-            val line = RoundedControlBorder(theme, Insets(0, 0, 0, 0), 1)
-            border = BorderFactory.createCompoundBorder(line, EmptyBorder(14, 18, 17, 17))
+            border = EmptyBorder(14, 18, 17, 17)
             add(header, BorderLayout.NORTH)
             add(JPanel(BorderLayout()).apply {
                 isOpaque = false
@@ -458,6 +464,7 @@ internal class DialogSheets(private val theme: () -> CoverTheme) {
         dialog.setSize(dialog.width.coerceIn(min(360, screen.width), screen.width),
             dialog.height.coerceAtMost((screen.height - 75).coerceAtLeast(260)))
         dialog.setLocationRelativeTo(owner)
+        chrome.refresh()
         dialog.isVisible = true
         return answer
     }

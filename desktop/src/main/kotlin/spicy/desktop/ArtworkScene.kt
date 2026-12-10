@@ -111,17 +111,18 @@ internal class ArtworkScene {
     private var coverWarp: CoverWarp? = null
     private var backdrop: BufferedImage? = null
     private var outgoingBackdrop: BufferedImage? = null
-    private var backdropTheme: CoverTheme? = null
     private var backdropMode = ""
-    private var backdropAt = 0L
+    private var frameRequested = true
+    private val softwareScaler = BackdropScaler()
+    private var softwareBackdrop: BufferedImage? = null
 
     fun setCover(cover: BufferedImage?) {
         target = CoverTheme.from(cover)
-        if (backdropTheme != null) outgoingBackdrop = backdrop
+        if (backdrop != null) outgoingBackdrop = backdrop
         backdrop = null
+        softwareBackdrop = null
         previous = theme
         changedAt = nowMs()
-        backdropTheme = null
         coverWarp = cover?.let(::CoverWarp)
     }
 
@@ -130,13 +131,17 @@ internal class ArtworkScene {
         phase = previewPhase
     }
 
+    fun isAnimating(settings: Settings, now: Long) = !settings.reduceMotion &&
+        (now - changedAt <= 800 || coverWarp != null && settings.background == "Motion")
+
+    fun requestFrame() { frameRequested = true }
+
     fun paint(g: Graphics2D, width: Int, height: Int, settings: Settings, playing: Boolean) {
         if (width <= 0 || height <= 0) return
-        val now = nowMs()
+        val nanos = System.nanoTime()
+        val now = nanos / 1_000_000
         val t = if (settings.reduceMotion) 1.0 else smoothstep((now - changedAt) / 780.0)
         theme = if (t >= 1.0) target else previous.toward(target, t)
-        val dt = ((now - frameAt) / 1000.0).coerceIn(0.0, .05)
-        frameAt = now
         if (settings.background == "Solid") {
             g.color = theme.base
             g.fillRect(0, 0, width, height)
@@ -162,33 +167,46 @@ internal class ArtworkScene {
             }
         }
         val moving = settings.background == "Motion" && !settings.reduceMotion
-        if (moving) {
-            val goal = if (playing) 1.44 else .10
-            motionRate += (goal - motionRate) * (1 - exp(-dt / .6))
-            phase += dt * motionRate
-        }
-        val downsample = max(1.0, max(width, height) / 282.0)
+        val longest = max(width, height)
+        val transform = g.transform
+        val displayScale = max(transform.scaleX, transform.scaleY)
+        // The soft backdrop needs fewer samples than the text. Keep its animated pass bounded.
+        val sampleLimit = (if (moving) 320 else 720) * settings.resolutionScale
+        val downsample = max(1.0 / displayScale, longest / sampleLimit)
         val sampleWidth = (width / downsample).roundToInt().coerceAtLeast(1)
         val sampleHeight = (height / downsample).roundToInt().coerceAtLeast(1)
         val previousSample = backdrop
-        if (previousSample == null || previousSample.width != sampleWidth || previousSample.height != sampleHeight) {
+        val resized = previousSample == null || previousSample.width != sampleWidth || previousSample.height != sampleHeight
+        if (resized) {
             backdrop = BufferedImage(sampleWidth, sampleHeight, BufferedImage.TYPE_INT_RGB)
-            backdropTheme = null
         }
         val image = checkNotNull(backdrop)
         val mode = settings.background + if (settings.reduceMotion) " still" else ""
-        if (backdropMode != mode || backdropTheme == null ||
-            (moving || backdropTheme != theme) && now - backdropAt >= 32) {
+        val updated = resized || backdropMode != mode || moving && frameRequested
+        frameRequested = false
+        if (updated) {
+            if (moving) {
+                val dt = ((nanos - frameAt) / 1_000_000_000.0).coerceIn(0.0, .25)
+                val goal = if (playing) 1.44 else .10
+                motionRate += (goal - motionRate) * (1 - exp(-dt / .6))
+                phase += dt * motionRate
+            }
+            frameAt = nanos
             val strength = if (settings.background == "Cover blur") 0f else 1f
             val zoom = (1.02 + .012 * min(1.0, motionRate)).toFloat()
-            warp.render(image, if (moving) phase else 0.0, strength, zoom, 1f)
+            warp.render(image, if (moving) phase else 0.0, strength, zoom)
             backdropMode = mode
-            backdropTheme = theme
-            backdropAt = now
         }
         val composite = g.composite
         if (fade < 1f) g.composite = AlphaComposite.SrcOver.derive(fade)
-        g.drawImage(image, 0, 0, width, height, null)
+        val pixelWidth = (width * transform.scaleX).roundToInt()
+        val pixelHeight = (height * transform.scaleY).roundToInt()
+        val presentation = if (!g.deviceConfiguration.imageCapabilities.isAccelerated &&
+            pixelWidth > 0 && pixelHeight > 0 && (image.width != pixelWidth || image.height != pixelHeight)) {
+            softwareBackdrop?.takeIf { !updated && it.width == pixelWidth && it.height == pixelHeight }
+                ?: softwareScaler.scale(image, pixelWidth, pixelHeight).also { softwareBackdrop = it }
+        } else image
+        g.drawImage(presentation, 0, 0, width, height, null)
         g.composite = composite
     }
 

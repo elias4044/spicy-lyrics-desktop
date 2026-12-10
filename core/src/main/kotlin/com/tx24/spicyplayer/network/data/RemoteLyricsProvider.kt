@@ -12,8 +12,10 @@ data class LyricsLookupRequest(
     val title: String,
     val album: String,
     val durationSeconds: Int,
-    /** Manual/cache override; bypasses metadata matching when present. */
+    /** A Spotify ID reported by the player or supplied manually. */
     val spotifyTrackId: String? = null,
+    /** A player-reported ID may have other releases for the same recording. */
+    val allowSpotifyAlternates: Boolean = false,
 ) {
     /**
      * Whether a catalogue entry [seconds] long can be this track. A length of zero on either side is
@@ -93,6 +95,8 @@ data class LyricsAttribution(
     val songwriters: List<String> = emptyList(),
     val maker: LyricsContributor? = null,
     val uploader: LyricsContributor? = null,
+    /** A catalogue link that should travel with the lyrics even when they are blended. */
+    val providerUrl: String? = null,
 )
 
 enum class ProviderFailureCategory {

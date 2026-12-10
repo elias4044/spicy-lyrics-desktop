@@ -9,5 +9,13 @@ if (!$studio) { throw 'The Visual C++ x64 build tools are required.' }
 $env:SPICY_VC_VARS = Join-Path $studio.Trim() 'VC\Auxiliary\Build\vcvars64.bat'
 $env:SPICY_NATIVE_SOURCE = $source
 $env:SPICY_NATIVE_OUTPUT = $nativeOutput
-& cmd.exe /d /c (Join-Path $PSScriptRoot 'compile-native.cmd')
-if ($LASTEXITCODE -ne 0) { throw "Media bridge build failed ($LASTEXITCODE)." }
+$originalBuildPath = $env:Path
+try {
+    # vcvars cannot parse inherited PATH entries containing literal quotes.
+    $env:Path = $env:Path.Replace('"', '')
+    & cmd.exe /d /c (Join-Path $PSScriptRoot 'compile-native.cmd')
+    $nativeExit = $LASTEXITCODE
+} finally {
+    $env:Path = $originalBuildPath
+}
+if ($nativeExit -ne 0) { throw "Media bridge build failed ($nativeExit)." }

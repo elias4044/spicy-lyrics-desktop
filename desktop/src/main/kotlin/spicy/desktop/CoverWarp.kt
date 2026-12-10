@@ -12,28 +12,32 @@ internal class CoverWarp(cover: BufferedImage) {
     private val gridY = FloatArray(gridX.size)
     private val sample = FloatArray(3)
 
-    fun render(image: BufferedImage, phase: Double, strength: Float, scale: Float, blend: Float) {
+    private var output = IntArray(0)
+    private var columns = Axis(0, gridSize)
+    private var rows = Axis(0, gridSize)
+
+    fun render(image: BufferedImage, phase: Double, strength: Float, scale: Float) {
         val w = image.width
         val h = image.height
-        val output = (image.raster.dataBuffer as DataBufferInt).data
+        if (columns.indices.size != w) columns = Axis(w, gridSize)
+        if (rows.indices.size != h) rows = Axis(h, gridSize)
+        if (output.size != w * h) output = IntArray(w * h)
         buildGrid(phase.toFloat() * .05f, strength, scale)
-        val horizontal = (gridSize - 1f) / max(1, w - 1)
-        val vertical = (gridSize - 1f) / max(1, h - 1)
         for (y in 0 until h) {
-            val gy = y * vertical
-            val iy = gy.toInt().coerceAtMost(gridSize - 2)
-            val fy = gy - iy
-            val cy = y / max(1f, h - 1f) - .5f
+            val gridRow = rows.indices[y] * gridSize
+            val fy = rows.fractions[y]
+            val cy = rows.centered[y]
+            val darken = 1f - .13f * smooth(cy * 2f)
+            val rowShade = 1f - .27f * cy * cy
+            val pixelRow = y * w
             for (x in 0 until w) {
-                val gx = x * horizontal
-                val ix = gx.toInt().coerceAtMost(gridSize - 2)
-                val fx = gx - ix
-                val i = iy * gridSize + ix
+                val fx = columns.fractions[x]
+                val i = gridRow + columns.indices[x]
                 val u = bilinear(gridX, i, gridSize, fx, fy)
                 val v = bilinear(gridY, i, gridSize, fx, fy)
                 sampleTexture(u, v)
-                val cx = x / max(1f, w - 1f) - .5f
-                val vignette = (1f - .27f * (cx * cx + cy * cy)) * (1f - .13f * smooth(cy * 2f))
+                val cx = columns.centered[x]
+                val vignette = (rowShade - .27f * cx * cx) * darken
                 val r = sample[0] * vignette
                 val g = sample[1] * vignette
                 val b = sample[2] * vignette
@@ -45,8 +49,26 @@ internal class CoverWarp(cover: BufferedImage) {
                 // Tiny fixed dither keeps low-bit-depth gradients from banding when enlarged.
                 val dither = (((x * 73 xor y * 151) and 15) - 7.5f) / 16
                 fun channel(value: Float) =
-                    ((cssLuma + (value - cssLuma) * 2.5f).coerceIn(0f, 1f) * 174 * blend + dither).roundToInt().coerceIn(0, 255)
-                output[y * w + x] = channel(sr) shl 16 or (channel(sg) shl 8) or channel(sb)
+                    ((cssLuma + (value - cssLuma) * 2.5f).coerceIn(0f, 1f) * 174 + dither).roundToInt()
+                output[pixelRow + x] = channel(sr) shl 16 or (channel(sg) shl 8) or channel(sb)
+            }
+        }
+        image.raster.setDataElements(0, 0, w, h, output)
+    }
+
+    private class Axis(length: Int, gridSize: Int) {
+        val centered = FloatArray(length)
+        val indices = IntArray(length)
+        val fractions = FloatArray(length)
+
+        init {
+            val step = (gridSize - 1f) / max(1, length - 1)
+            for (position in 0 until length) {
+                val cell = position * step
+                val index = cell.toInt().coerceAtMost(gridSize - 2)
+                indices[position] = index
+                fractions[position] = cell - index
+                centered[position] = position / max(1f, length - 1f) - .5f
             }
         }
     }

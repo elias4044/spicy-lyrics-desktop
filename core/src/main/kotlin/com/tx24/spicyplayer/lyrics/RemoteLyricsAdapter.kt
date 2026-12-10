@@ -91,6 +91,7 @@ object RemoteLyricsAdapter {
                 ?: attribution?.originName ?: selection.source.displayName,
             maker = attribution?.maker,
             uploader = attribution?.uploader,
+            providerUrl = attribution?.providerUrl,
             songwriters = (attribution?.songwriters.orEmpty() + parsedTtml?.songwriters.orEmpty())
                 .map { decodeEntities(it).trim() }.filter(String::isNotBlank).distinct(),
             sourceRomanized = unromanized.any { line -> line.words.any { it.romanized != null } },

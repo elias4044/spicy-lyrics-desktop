@@ -49,7 +49,7 @@ class LrcRedLyricsProvider @Inject constructor(
     }
 
     override suspend fun fetch(request: LyricsLookupRequest): ProviderResult = guarded {
-        val (_, song) = firstSong(request) ?: return@guarded ProviderResult.Miss
+        val (_, song) = firstSong(request, requireLyrics = true) ?: return@guarded ProviderResult.Miss
         songPayload(song)?.let { ProviderResult.Hit(it) } ?: ProviderResult.Miss
     }
 
@@ -81,14 +81,26 @@ class LrcRedLyricsProvider @Inject constructor(
      * The first of the matched recordings lrc.red has a song for: its site search finds the ISRCs,
      * the Spotify matcher picks the hit, and its alternates are tried in turn.
      */
-    private suspend fun firstSong(request: LyricsLookupRequest): Pair<String, JsonObject>? {
+    private suspend fun firstSong(request: LyricsLookupRequest, requireLyrics: Boolean = false): Pair<String, JsonObject>? {
         val search = "$BASE/search.json".toHttpUrl().newBuilder()
             .addQueryParameter("q", "${request.title} ${request.artist}").build()
-        val candidates = client.json(search, gson).getAsJsonArray("hits").orEmpty().mapNotNull { element ->
+        val firstPage = client.json(search, gson)
+        val seen = mutableSetOf<String>()
+        findSong(request, firstPage, requireLyrics, seen)?.let { return it }
+        val after = firstPage.get("next")?.takeIf { it.isJsonPrimitive && it.asJsonPrimitive.isString }
+            ?.asString?.takeIf(String::isNotBlank) ?: return null
+        val secondPage = client.json(search.newBuilder().addQueryParameter("after", after).build(), gson)
+        return findSong(request, secondPage, requireLyrics, seen)
+    }
+
+    private suspend fun findSong(
+        request: LyricsLookupRequest, page: JsonObject, requireLyrics: Boolean, seen: MutableSet<String>,
+    ): Pair<String, JsonObject>? {
+        val candidates = page.getAsJsonArray("hits").orEmpty().mapNotNull { element ->
             val hit = element.takeIf { it.isJsonObject }?.asJsonObject ?: return@mapNotNull null
             fun string(key: String) = hit.get(key)?.takeIf { it.isJsonPrimitive }?.asString
             SpotifyTrackCandidate(
-                id = string("isrc") ?: return@mapNotNull null,
+                id = string("isrc")?.takeIf { it.matches(UnisonLyricsProvider.ISRC) } ?: return@mapNotNull null,
                 title = string("title") ?: return@mapNotNull null,
                 artists = listOfNotNull(string("artist")),
                 album = string("album").orEmpty(),
@@ -98,19 +110,21 @@ class LrcRedLyricsProvider @Inject constructor(
         val local = LocalTrackMetadata(request.title, request.artist, request.album, request.durationSeconds * 1000L)
         val match = SpotifyTrackMatcher.resolve(local, candidates) as? SpotifyTrackResolution.Matched ?: return null
         for (isrc in listOf(match.track, *match.alternates.toTypedArray()).map { it.candidate.id }) {
+            if (!seen.add(isrc)) continue
             val url = synced[isrc]?.let { "$BASE/s/$isrc.song.json?synced=$it" } ?: "$BASE/s/$isrc.song.json"
             val song = try {
                 client.json(url, gson)
             } catch (missing: HttpStatusException) {
                 if (missing.code == 404) continue else throw missing
             }
-            return isrc to song
+            if (!requireLyrics || song.lyricSource() != null) return isrc to song
         }
         return null
     }
 
     companion object {
         private const val BASE = "https://lrc.red"
+        const val ATTRIBUTION_URL = "$BASE/"
         internal const val SYNC_CALL_TIMEOUT_S = 90L
         private val RENAMED_ATTRIBUTE = Regex("""(?<=\s)lrc:(?=[A-Za-z]+=)""")
 
@@ -127,15 +141,17 @@ class LrcRedLyricsProvider @Inject constructor(
          * [byModel] overrides the song's own flag, which the sync request's answer leaves out.
          */
         fun songPayload(song: JsonObject, byModel: Boolean? = null): RemoteLyricsPayload? {
-            val ttml = song.get("source")?.takeIf { it.isJsonPrimitive }?.asString
-            if (ttml.isNullOrBlank()) return null
+            val ttml = song.lyricSource() ?: return null
             val byModel = byModel ?: (song.get("byModel")?.takeIf { it.isJsonPrimitive }?.asBoolean == true)
             return RemoteLyricsPayload(
                 ttmlLyrics = appleTtml(ttml),
                 sourceId = RemoteLyricsSource.LRC_RED_ID,
-                attribution = LyricsAttribution("lrc.red", originName = originOf(byModel)),
+                attribution = LyricsAttribution("lrc.red", originName = originOf(byModel), providerUrl = ATTRIBUTION_URL),
             )
         }
+
+        private fun JsonObject.lyricSource(): String? = get("source")
+            ?.takeIf { it.isJsonPrimitive && it.asJsonPrimitive.isString }?.asString?.takeIf(String::isNotBlank)
 
         /** The `error` lrc.red's sync request explains a refusal with, e.g. "We can't find the recording this comes from." */
         fun syncError(body: String): String? = runCatching {

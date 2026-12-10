@@ -22,6 +22,28 @@ class LrclibFallbackSelectionTest {
         assertEquals(matchingAlbum, source.chooseSearchResult(request, listOf(otherAlbum, wrongVersion, matchingAlbum)))
     }
 
+    @Test fun unknownDurationUsesAlbumAndRejectsConflictingReleases() {
+        val request = LyricsLookupRequest("Artist", "Song", "", 0)
+        val short = entry("Song", "Artist", "Single", 145.0)
+        val long = entry("Song", "Artist", "Album", 211.0)
+        assertEquals(short, source.chooseSearchResult(request, listOf(short)))
+        assertEquals(null, source.chooseSearchResult(request, listOf(short, long)))
+        assertEquals(long, source.chooseSearchResult(request.copy(album = "Album"), listOf(short, long)))
+    }
+
+    @Test fun retriesCreditsWithoutChangingRecordingVersion() = kotlinx.coroutines.runBlocking {
+        val match = entry("Song", "Artist", "Album", 210.0)
+        val fallback = LyricsSource(object : LyricsService {
+            override suspend fun getSongLyrics(artistName: String, trackName: String, albumName: String?, durationSeconds: Int?): SongLyricsNetwork =
+                throw LyricsServiceException(404, null)
+            override suspend fun searchSongLyrics(artistName: String, trackName: String) =
+                if (artistName == "Artist" && trackName == "Song") listOf(match) else emptyList()
+        })
+        val request = LyricsLookupRequest("Artist, Guest", "Song (feat. Guest)", "Album", 210)
+        assertEquals(match.plainLyrics, (fallback.fetch(request) as ProviderResult.Hit).payload.plainLyrics)
+        assertEquals(null, source.chooseSearchResult(request.copy(title = "Song (Live)"), listOf(match)))
+    }
+
     @Test fun instrumentalRecordIsAMissNotAnError() = kotlinx.coroutines.runBlocking {
         val instrumental = LyricsSource(object : LyricsService {
             override suspend fun getSongLyrics(artistName: String, trackName: String, albumName: String?, durationSeconds: Int?) =

@@ -40,6 +40,7 @@ sealed interface LyricsState {
         val sourceRomanized: Boolean = false,
         /** The language of the lines' own translations ([TimedLine.translation]), when the source says. */
         val translationLanguage: String? = null,
+        val providerUrl: String? = null,
     ) : LyricsState
     /**
      * A notice in place of lyrics. [kind] gives its headline and explanation; [detail] says which

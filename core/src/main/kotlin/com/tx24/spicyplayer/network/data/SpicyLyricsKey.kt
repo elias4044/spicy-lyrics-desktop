@@ -6,6 +6,11 @@ package com.tx24.spicyplayer.network.data
  * Without one the app uses the built-in key. Rate limits are per IP address, not per key.
  */
 object SpicyLyricsKey {
+    const val PUBLIC_KEY = "sl_pk_g5hVbv1JkmhqmrKrgS0IBoSjquCF5C01rXj303W6J9o"
+
+    fun resolve(ownKey: String, environmentKey: String = ""): String =
+        listOf(ownKey, environmentKey).firstNotNullOfOrNull { (check(it) as? Check.Ok)?.key } ?: PUBLIC_KEY
+
     /** Spicy Lyrics Mobile's page in the developer site's catalog, where Add hands out the key. */
     const val CATALOG_URL = "https://developers.spicylyrics.org/catalog/spicy-player"
 

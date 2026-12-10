@@ -8,7 +8,6 @@ import java.io.File
 import java.util.Base64
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
-import javax.imageio.ImageIO
 
 data class MediaSession(val id: String, val playing: Boolean) {
     val name: String get() = when {
@@ -33,7 +32,8 @@ data class MediaState(
 
 data class UpcomingTrack(val title: String, val artist: String = "", val art: BufferedImage? = null)
 
-class Playback(private val helper: File, private val changed: (MediaState) -> Unit) : AutoCloseable {
+class Playback(private val helper: File, private val changed: (MediaState) -> Unit,
+               private val artworkCache: ArtworkCache? = null) : AutoCloseable {
     private val worker = Executors.newSingleThreadScheduledExecutor { Thread(it, "Windows media").apply { isDaemon = true } }
     private val gson = Gson()
     private var process: Process? = null
@@ -43,9 +43,12 @@ class Playback(private val helper: File, private val changed: (MediaState) -> Un
     private var localFile: String? = null
     private var localDuration = 0L
     private var last: MediaState = MediaState()
-    private var fetchedCover: String? = null
-    private var coverAttempts = 0
-    private var nextCoverPoll = 0L
+    private val coverRetry = ArtworkRetry()
+    private val covers = object : LinkedHashMap<String, BufferedImage>(16, .75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, BufferedImage>) = size > 12
+    }
+    private var timelineSample = 0L
+    private var timelineAt = 0L
     private var lastSeek = 0L
     private var tail: List<File> = emptyList()
     private var queueIndex = 0
@@ -92,7 +95,7 @@ class Playback(private val helper: File, private val changed: (MediaState) -> Un
             if (session == "local" && mode != session) runCatching { request("cmd" to "control", "session" to "local", "action" to "pause") }
             session = mode
             last = MediaState()
-            fetchedCover = null
+            coverRetry.reset()
             lastSeek = 0
             if (mode !in setOf("manual", "demo", "browser")) poll()
         }
@@ -118,7 +121,7 @@ class Playback(private val helper: File, private val changed: (MediaState) -> Un
         localDuration = value.number("duration")
         session = "local"
         last = MediaState()
-        fetchedCover = null
+        coverRetry.reset()
         lastSeek = 0
     }
 
@@ -147,50 +150,72 @@ class Playback(private val helper: File, private val changed: (MediaState) -> Un
         }
     }
 
-    private fun poll() {
+    fun resync(expected: MediaState, done: (Boolean) -> Unit) {
+        worker.execute {
+            val delay = (650 - (nowMs() - lastSeek)).coerceAtLeast(0)
+            worker.schedule({
+                val synced = poll(expected)
+                onUi { if (!closed) done(synced) }
+            }, delay, TimeUnit.MILLISECONDS)
+        }
+    }
+
+    private fun poll(expected: MediaState? = null): Boolean {
         val selected = session
-        val result = runCatching { request("cmd" to "poll", "session" to selected) }.getOrElse {
+        if (selected in setOf("manual", "demo", "browser")) return false
+        val result = runCatching { request("cmd" to "poll", "session" to selected, "fresh" to (expected != null)) }.getOrElse {
             val error = it.message ?: "Can't read Windows media sessions."
-            if (last.error != error) publish(MediaState(error = error))
-            return
+            if (expected == null && last.error != error) publish(MediaState(error = error))
+            return false
         }
         val title = result.text("title")
         if (title.isBlank()) {
-            fetchedCover = null
+            coverRetry.reset()
             if (last.track != null || last.session != selected || last.error != null) publish(MediaState(session = selected))
-            return
+            return false
         }
         val now = nowMs()
         val id = result.text("id")
         val track = Track(title, result.text("artist"), result.text("album"),
             result.number("duration").takeIf { it > 0 } ?: if (selected == "local") localDuration else 0,
             localFile.takeIf { selected == "local" })
-        val identity = "$id|"+track.key+"|"+track.file.orEmpty()
+        val identity = listOf(id, track.key, track.album, track.file.orEmpty()).joinToString("\u001f")
+        val cacheKey = artworkKey(track)
         val fresh = last.track?.key != track.key || id != last.session || currentMode != selected || last.track?.file != track.file
+        val matching = expected?.session == id && expected.track?.key == track.key && expected.track?.file == track.file
         currentMode = selected
         val playing = result.flag("playing")
         val speed = result.decimal("rate").takeIf { it in .05..8.0 }?.toFloat() ?: 1f
         val clockAvailable = result.flag("clock")
         val age = result.number("age")
-        val updated = if (selected == "local" || age < 10L) now else now - age.coerceAtMost(86_400_000)
+        val sample = result.number("sample")
+        if (fresh || sample == 0L || sample != timelineSample) {
+            timelineSample = sample
+            timelineAt = now - age.coerceIn(0L, 86_400_000)
+        }
+        val updated = if (selected == "local") now else timelineAt
         if (fresh) lastSeek = 0
-        if (fresh || now - lastSeek > 650) {
+        val force = matching && clockAvailable && now - lastSeek >= 650
+        if (fresh || now - lastSeek >= 650) {
             val state = if (playing) 3 else 2
             val raw = result.number("position")
             val report = LyricClock.Report(state, playing && clockAvailable, raw, updated, speed)
-            if (fresh || selected == "local" || clock.isFresh(report)) clock.onReport(report, now, snap = fresh || selected == "local")
+            val snap = force || fresh || selected == "local" || clockAvailable && !last.clock
+            if (snap || clock.isFresh(report)) clock.onReport(report, now, snap)
         }
         val position = clock.positionAt(now).let { if (track.duration > 0) it.coerceAtMost(track.duration) else it }
         if (selected == "local" && !playing && track.duration > 0 && position >= track.duration - 180 && queueIndex + 1 < tail.size) {
             val nextIndex = queueIndex + 1
             if (runCatching { openFile(tail[nextIndex]) }.isSuccess) {
                 queueIndex = nextIndex
-                return
+                return false
             }
         }
         var state = MediaState(track, id, playing, position, now, speed, clockAvailable, result.flag("seek"),
             result.flag("toggle"), if (selected == "local") queueIndex + 1 < tail.size else result.flag("next"),
-            if (selected == "local") queueIndex > 0 else result.flag("previous"), if (!fresh) last.art else null)
+            if (selected == "local") queueIndex > 0 else result.flag("previous"),
+            covers[identity] ?: last.art.takeIf { !fresh && last.track?.album == track.album }
+                ?: artworkCache?.get(cacheKey)?.also { covers[identity] = it })
         val nextFile = if (selected == "local") tail.getOrNull(queueIndex + 1) else null
         if (nextFile != null && nextUpDue(position, track.duration)) {
             if (describedFile != nextFile) {
@@ -198,7 +223,7 @@ class Playback(private val helper: File, private val changed: (MediaState) -> Un
                 describedTrack = runCatching {
                     val details = request("cmd" to "describe", "path" to nextFile.absolutePath)
                     val pixels = details.text("cover").takeIf(String::isNotBlank)?.let {
-                        runCatching { ImageIO.read(Base64.getDecoder().decode(it).inputStream()) }.getOrNull()
+                        runCatching { decodeArtwork(Base64.getDecoder().decode(it)) }.getOrNull()
                     }
                     UpcomingTrack(details.text("title").ifBlank { nextFile.nameWithoutExtension }, details.text("artist"), pixels)
                 }.getOrElse { UpcomingTrack(nextFile.nameWithoutExtension) }
@@ -206,22 +231,24 @@ class Playback(private val helper: File, private val changed: (MediaState) -> Un
             state = state.copy(upcoming = describedTrack)
         }
         publish(state)
-        if (fetchedCover != identity) {
-            fetchedCover = identity
-            coverAttempts = 0
-            nextCoverPoll = 0L
-        }
-        if (state.art == null && coverAttempts < 4 && now >= nextCoverPoll) {
-            nextCoverPoll = now + (1_000L shl coverAttempts++)
+        if (expected != null) return force
+        if (state.art == null && coverRetry.due(identity, now)) {
             val artwork = runCatching {
                 val reply = request("cmd" to "poll", "session" to id, "cover" to true)
                 val cover = reply.text("cover").takeIf {
-                    reply.text("title") == track.title && reply.text("artist") == track.artist
+                    reply.text("id") == id && reply.text("title") == track.title &&
+                        reply.text("artist") == track.artist && reply.text("album") == track.album
                 }.orEmpty()
-                if (cover.isBlank()) null else ImageIO.read(Base64.getDecoder().decode(cover).inputStream())
+                if (cover.isBlank()) null else decodeArtwork(Base64.getDecoder().decode(cover))
             }.getOrNull()
-            if (artwork != null) publish(state.copy(art = artwork))
+            coverRetry.completed(artwork != null, nowMs())
+            if (artwork != null) {
+                val cached = artworkCache?.put(cacheKey, artwork) ?: artwork
+                covers[identity] = cached
+                publish(state.copy(art = cached))
+            }
         }
+        return false
     }
 
     private fun publish(state: MediaState) {

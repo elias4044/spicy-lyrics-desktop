@@ -7,6 +7,7 @@ import com.tx24.spicyplayer.network.data.blend.BlendDonors
 import com.tx24.spicyplayer.network.data.blend.BlendQuality
 import com.tx24.spicyplayer.network.data.blend.BlendText
 import com.tx24.spicyplayer.network.data.blend.LyricsBlender
+import com.tx24.spicyplayer.network.data.providers.LrcRedLyricsProvider
 
 /**
  * A blend: the lines of whatever ranks above it, under a donor's word timing, with a second donor
@@ -121,14 +122,20 @@ object LyricsBlends {
         // Nothing borrowed: the base's own document, which already stands above this blend.
         if (outcome.via == null && outcome.alone == base.source.id) return ProviderResult.Miss
         if (outcome.quality == BlendQuality.NONE) return ProviderResult.Miss
-        val writers = (base.payload.attribution?.songwriters.orEmpty() + outcome.doc.songwriters).distinct()
+        val attribution = base.payload.attribution
+        val writers = (attribution?.songwriters.orEmpty() + outcome.doc.songwriters).distinct()
         return ProviderResult.Hit(RemoteLyricsPayload(
             ttmlLyrics = BlendDocuments.toTtml(BlendDoc(outcome.doc.lines), outcome.quality),
+            sourceId = if (outcome.via != null) base.source.id else outcome.alone ?: base.source.id,
             blendSteadiness = outcome.steady,
             attribution = LyricsAttribution(
                 providerName = blend.displayName,
                 originName = outcome.via ?: outcome.alone?.let(nameOf),
                 songwriters = writers,
+                maker = attribution?.maker,
+                uploader = attribution?.uploader,
+                providerUrl = attribution?.providerUrl ?: LrcRedLyricsProvider.ATTRIBUTION_URL
+                    .takeIf { base.source.id == RemoteLyricsSource.LRC_RED_ID },
             ),
         ))
     }

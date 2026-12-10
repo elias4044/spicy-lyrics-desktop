@@ -108,7 +108,7 @@ class ProviderTextTest {
         fun source(ttml: String) = "\"source\":${Gson().toJson(ttml)}"
 
         val hand = LrcRedLyricsProvider.songPayload(song(source(apple)))!!
-        assertEquals(LyricsAttribution("lrc.red", originName = "Apple Music"), hand.attribution)
+        assertEquals(LyricsAttribution("lrc.red", originName = "Apple Music", providerUrl = "https://lrc.red/"), hand.attribution)
         assertTrue(hand.ttmlLyrics!!.contains("""itunes:timing="Word""""))
 
         // The model's sync is marked only in song.json (bloom, QZZ782503620).

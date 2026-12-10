@@ -79,7 +79,12 @@ class SpicyLyricsProvider @Inject constructor(
             )
         }
 
-        val ids = request.spotifyTrackId?.let(::listOf) ?: run {
+        val directId = request.spotifyTrackId
+        if (directId != null && !request.allowSpotifyAlternates) return fetchId(directId)
+        val direct = directId?.let { fetchId(it) }
+        if (direct is ProviderResult.Hit && direct.quality() == RemoteLyricsQuality.WORD_SYNCED && direct.isUpload()) return direct
+        if (direct != null && direct !is ProviderResult.Hit && direct != ProviderResult.Miss) return direct
+        val ids = run {
             // The match is a Spotify search, which fails on its own terms (rate limits, a rotated
             // query hash). Left uncaught, those reached the lookup as an "unknown" error.
             val resolution = try {
@@ -94,17 +99,21 @@ class SpicyLyricsProvider @Inject constructor(
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (error: IOException) {
-                return ProviderResult.Unavailable(ProviderFailureCategory.NETWORK, "Spotify match: ${error.message}", retryable = true)
+                return direct ?: ProviderResult.Unavailable(ProviderFailureCategory.NETWORK, "Spotify match: ${error.message}", retryable = true)
             } catch (error: Exception) {
-                return ProviderResult.Unavailable(ProviderFailureCategory.MALFORMED_RESPONSE, "Spotify match: ${error.message ?: error::class.simpleName}")
+                return direct ?: ProviderResult.Unavailable(ProviderFailureCategory.MALFORMED_RESPONSE, "Spotify match: ${error.message ?: error::class.simpleName}")
             }
             when (resolution) {
                 is SpotifyTrackResolution.Matched ->
                     (listOf(resolution.track) + resolution.alternates).map { it.candidate.id }
-                is SpotifyTrackResolution.Ambiguous, SpotifyTrackResolution.NotFound -> return ProviderResult.NeedsMatch
+                is SpotifyTrackResolution.Ambiguous, SpotifyTrackResolution.NotFound -> return direct ?: ProviderResult.NeedsMatch
             }
+        }.let { matched ->
+            if (directId == null) matched
+            else if (directId in matched) matched.filterNot { it == directId }
+            else return direct ?: ProviderResult.Miss
         }
-        if (ids.size == 1) return fetchId(ids.single())
+        if (ids.isEmpty()) return direct ?: ProviderResult.Miss
         // A community upload lives on one Spotify ID; the song's other IDs (single, album,
         // compilation) often answer with the catalogue copy instead, or nothing. All are asked at
         // once, so a song whose best ID has no upload costs one round trip, not two.
@@ -118,8 +127,9 @@ class SpicyLyricsProvider @Inject constructor(
             listOf(first) + asks.drop(1).awaitAll()
         }
         // Better timing first, then an upload over the catalogue copy, then the best-ranked ID.
-        return results.filterIsInstance<ProviderResult.Hit>()
-            .maxWithOrNull(compareBy<ProviderResult.Hit>({ it.quality().rank }, { it.isUpload() }).thenByDescending { results.indexOf(it) })
+        val candidates = listOfNotNull(direct) + results
+        return candidates.filterIsInstance<ProviderResult.Hit>()
+            .maxWithOrNull(compareBy<ProviderResult.Hit>({ it.quality().rank }, { it.isUpload() }).thenByDescending { candidates.indexOf(it) })
             ?: results.firstOrNull { it !is ProviderResult.Miss }
             ?: ProviderResult.Miss
     }
@@ -128,7 +138,7 @@ class SpicyLyricsProvider @Inject constructor(
         (this as? ProviderResult.Hit)?.payload?.measuredQuality() ?: RemoteLyricsQuality.NONE
 
     private fun ProviderResult.isUpload() =
-        (this as? ProviderResult.Hit)?.payload?.attribution?.let { it.uploader != null || it.maker != null } == true
+        (this as? ProviderResult.Hit)?.payload?.attribution?.originName == "Spicy Lyrics Community"
 
     private suspend fun fetchId(spotifyId: String): ProviderResult {
         val url = "https://api.spicylyrics.org/v1/lyrics"
@@ -193,11 +203,19 @@ class SpicyLyricsProvider @Inject constructor(
         if (root.get("Status")?.asInt != 200) return ProviderResult.Miss
         val body = root.getAsJsonObject("Body") ?: return malformed("Missing Body")
         val lyrics = spicyBodyPayload(body) ?: return malformed("No usable lyric content")
-        val upload = body.getAsJsonObject("UploadAttribution")
+        val source = body.get("source")?.takeIf { it.isJsonPrimitive }?.asString?.trim()?.takeIf(String::isNotEmpty)
+        val reportedOrigin = source?.let(::spicyOriginName)
+        val upload = body.get("UploadAttribution")?.takeIf { it.isJsonObject }?.asJsonObject
+            ?.takeIf { source == null || reportedOrigin == "Spicy Lyrics Community" }
+        val origin = when {
+            reportedOrigin != null && !source.equals("unknown", ignoreCase = true) -> reportedOrigin
+            upload != null -> "Spicy Lyrics Community"
+            else -> "Unknown source"
+        }
         return ProviderResult.Hit(lyrics.copy(
             attribution = LyricsAttribution(
                 providerName = "Spicy Lyrics",
-                originName = spicyOriginName(body.get("source")?.takeIf { it.isJsonPrimitive }?.asString),
+                originName = origin,
                 songwriters = body.getAsJsonArray("SongWriters")?.mapNotNull { it.takeIf { value -> value.isJsonPrimitive }?.asString }.orEmpty(),
                 maker = upload?.contributor("Maker"),
                 uploader = upload?.contributor("Uploader"),

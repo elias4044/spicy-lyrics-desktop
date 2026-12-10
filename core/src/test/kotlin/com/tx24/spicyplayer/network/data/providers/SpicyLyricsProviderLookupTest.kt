@@ -87,6 +87,17 @@ class SpicyLyricsProviderLookupTest {
         assertEquals(RemoteLyricsQuality.WORD_SYNCED, result.payload.measuredQuality())
     }
 
+    @Test fun communitySyncWinsOverTheKnownSpotifyReleaseWithTheSameTimingQuality() = runBlocking {
+        val provider = provider(mapOf(
+            "first" to Answer(0, wordSynced("catalogue")),
+            "second" to Answer(0, wordSynced("community", upload = true)),
+        ))
+
+        val result = provider.fetch(request.copy(spotifyTrackId = "first", allowSpotifyAlternates = true)) as ProviderResult.Hit
+
+        assertEquals(listOf("community"), result.payload.attribution?.songwriters)
+    }
+
     @Test fun anUploadOnTheFirstIdNeitherWaitsForNorKeepsTheSecond() = runBlocking {
         val secondDone = CountDownLatch(1)
         val provider = provider(mapOf(

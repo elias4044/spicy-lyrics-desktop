@@ -4,6 +4,8 @@ param(
     [ValidatePattern('^\d+\.\d+\.\d+$')]
     [string] $Version = '0.1.0',
     [string] $WixBin,
+    [string] $PackagingJavaHome = $env:JAVA_HOME,
+    [string] $RuntimeImage,
     [switch] $PortableOnly,
     [switch] $SkipTests,
     [string] $AppImage,
@@ -12,8 +14,8 @@ param(
 $ErrorActionPreference = 'Stop'
 $project = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
 $output = (New-Item -Path $OutputDirectory -ItemType Directory -Force).FullName
-$jpackage = if ($env:JAVA_HOME) { Join-Path $env:JAVA_HOME 'bin\jpackage.exe' } else { 'jpackage.exe' }
-$java = if ($env:JAVA_HOME) { Join-Path $env:JAVA_HOME 'bin\java.exe' } else { 'java.exe' }
+$jpackage = if ($PackagingJavaHome) { Join-Path $PackagingJavaHome 'bin\jpackage.exe' } else { 'jpackage.exe' }
+$java = if ($PackagingJavaHome) { Join-Path $PackagingJavaHome 'bin\java.exe' } else { 'java.exe' }
 $icon = $null
 $diagnostics = @(if ($VerbosePreference -eq 'Continue') { '--verbose' })
 $repository = 'https://github.com/elias4044/spicy-lyrics-desktop'
@@ -38,9 +40,9 @@ try {
         Write-Host 'Building the Windows media bridge'
         & (Join-Path $PSScriptRoot 'build-native.ps1')
         $gradleTasks = @(':desktop:installDist')
-        if (!$SkipTests) { $gradleTasks = @(':core:test') + $gradleTasks }
+        if (!$SkipTests) { $gradleTasks = @(':core:test', ':desktop:test') + $gradleTasks }
         if ($SkipTests) { Write-Host 'Building the desktop app (tests skipped)' }
-        else { Write-Host 'Running core tests and building the desktop app' }
+        else { Write-Host 'Running core and desktop tests and building the desktop app' }
         & .\gradlew.bat @gradleTasks --console=plain
         if ($LASTEXITCODE -ne 0) { throw 'Gradle build failed.' }
         $appInput = Join-Path $project 'desktop\build\install\SpicyLyrics\lib'
@@ -54,8 +56,14 @@ try {
         Write-Host 'Creating the portable app and embedding its Windows icon'
         $imageArgs = @('--type', 'app-image', '--name', 'SpicyLyrics', '--app-version', $Version, '--icon', $icon,
             '--dest', $output, '--input', $appInput, '--main-class', 'spicy.desktop.MainKt', '--main-jar', 'desktop.jar',
-            '--add-modules', 'java.desktop,java.logging,java.net.http,java.naming,jdk.httpserver,jdk.crypto.ec,java.management',
-            '--vendor', 'elias4044', '--copyright', 'Spicy Lyrics Desktop by elias4044. GNU AGPL v3.')
+            '--vendor', 'elias4044', '--copyright', 'Spicy Lyrics Desktop by elias4044. GNU AGPL v3.',
+            '--java-options', '--enable-native-access=ALL-UNNAMED')
+        if ($RuntimeImage) {
+            $imageArgs += @('--runtime-image', (Resolve-Path -LiteralPath $RuntimeImage).Path)
+        } else {
+            $imageArgs += @('--add-modules', 'java.desktop,java.logging,java.net.http,java.naming,jdk.httpserver,jdk.crypto.ec,java.management',
+                '--jlink-options', '--strip-native-commands --strip-debug --no-man-pages --no-header-files --bind-services')
+        }
         & $jpackage @imageArgs @diagnostics
         if ($LASTEXITCODE -ne 0) { throw 'Windows application image build failed.' }
         $AppImage = Join-Path $output 'SpicyLyrics'

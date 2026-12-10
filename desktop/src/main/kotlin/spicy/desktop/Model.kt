@@ -14,14 +14,18 @@ import javax.swing.SwingUtilities
 
 data class Track(
     val title: String, val artist: String = "", val album: String = "", val duration: Long = 0,
-    val file: String? = null,
+    val file: String? = null, val spotifyId: String? = null,
 ) {
     val key: String get() = "$title\u001f$artist"
     fun lookup(spotifyId: String? = null): LyricsLookupRequest {
         val clean = TrackNameCleaner.clean(title, artist)
-        return LyricsLookupRequest(clean.artist, clean.title, album, ((duration + 500) / 1000).toInt(), spotifyId)
+        return LyricsLookupRequest(clean.artist, clean.title, album, ((duration + 500) / 1000).toInt(),
+            spotifyId ?: this.spotifyId, allowSpotifyAlternates = spotifyId == null && this.spotifyId != null)
     }
 }
+
+internal fun spotifyTrackId(value: String): String? =
+    Regex("[A-Za-z0-9]{22}").matchEntire(value)?.value
 
 data class Settings(
     val policy: RemoteLyricsPolicy = RemoteLyricsPolicy(),
@@ -59,12 +63,52 @@ data class Settings(
     val coverStage: Boolean = false,
     val coverRight: Boolean = false,
     val reduceMotion: Boolean = false,
+    val frameRateLimit: Int = 60,
+    val renderScale: Int = 100,
+    val showCoverArt: Boolean = true,
     val alwaysOnTop: Boolean = false,
+    val rememberWindow: Boolean = true,
+    val miniAlwaysOnTop: Boolean = true,
+    val miniSize: MiniSize = MiniSize.Standard,
+    val playerLayout: PlayerLayout = PlayerLayout.Adaptive,
     val hidePrevious: Boolean = false,
     val fullCover: Boolean = false,
     val credits: Boolean = true,
     val welcomeSeen: Boolean = false,
 )
+
+internal val frameRateOptions = listOf(15, 24, 30, 45, 60, 75, 90, 120, 144, 165, 180, 240, 300, 360)
+internal val renderScaleOptions = listOf(50, 75, 100, 125, 150)
+internal val Settings.animationFps: Int get() = frameRateLimit.coerceIn(frameRateOptions.first(), frameRateOptions.last())
+internal val Settings.frameInterval: Int get() = kotlin.math.ceil(1000.0 / animationFps).toInt()
+internal val Settings.resolutionScale: Double get() = renderScale.coerceIn(renderScaleOptions.first(), renderScaleOptions.last()) / 100.0
+
+internal enum class PerformancePreset(val label: String) {
+    Quality("Quality"), Balanced("Balanced"), LowPower("Low power");
+
+    fun applyTo(settings: Settings): Settings = settings.copy(
+        frameRateLimit = when (this) { Quality -> 60; Balanced -> 30; LowPower -> 24 },
+        renderScale = if (this == LowPower) 75 else 100,
+        background = when (this) { Quality -> "Motion"; Balanced -> "Cover blur"; LowPower -> "Solid" },
+        lyricGlow = this == Quality,
+        distanceBlur = this == Quality,
+        reduceMotion = this == LowPower,
+    )
+
+    fun matches(settings: Settings) = applyTo(settings) == settings
+}
+
+enum class MiniSize(val label: String, val width: Int, val height: Int) {
+    Small("Small", 380, 250),
+    Standard("Standard", 500, 305),
+    Large("Large", 650, 405),
+}
+
+enum class PlayerLayout(val label: String) {
+    Adaptive("Adaptive"),
+    Stacked("Stacked"),
+    LyricsOnly("Lyrics only"),
+}
 
 class SettingsStore(private val file: File) {
     private val gson = Gson()

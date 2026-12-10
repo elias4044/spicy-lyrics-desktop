@@ -17,14 +17,14 @@ import java.io.File
 import java.util.UUID
 import javax.swing.*
 import javax.swing.border.EmptyBorder
+import kotlin.math.roundToInt
 
 class SettingsDialog(private val app: DesktopApp) {
-    private val dialog = JDialog(app.frame, "$APP_TITLE Settings", false).apply { isUndecorated = true }
+    private val dialog = JDialog(app.frame, "$APP_TITLE Settings", false)
     private val colors = CoverTheme(Color(26, 26, 26), listOf(Color(21, 21, 21)), Color(224, 224, 224))
     private val secondary = Color(185, 185, 185)
     private val theme = { colors }
     private val sheets = DialogSheets(theme)
-    private val chrome = WindowChrome(dialog, theme)
     private val cards = AnimatedCards()
     private val sourceLayout = box(BoxLayout.Y_AXIS).apply { isOpaque = false }
     private lateinit var timingPage: JScrollPane
@@ -42,8 +42,9 @@ class SettingsDialog(private val app: DesktopApp) {
         }
         dialog.contentPane = content()
         if (dialog.width == 0) dialog.setSize(908, 670)
-        dialog.minimumSize = Dimension(690, 430)
+        dialog.minimumSize = Dimension(580, 360)
         dialog.setLocationRelativeTo(app.frame)
+        dialog.bounds = fitToWorkArea(dialog.bounds, workArea(app.frame.graphicsConfiguration))
         dialog.defaultCloseOperation = WindowConstants.HIDE_ON_CLOSE
         dialog.rootPane.registerKeyboardAction({ dialog.isVisible = false }, KeyStroke.getKeyStroke("ESCAPE"),
             JComponent.WHEN_IN_FOCUSED_WINDOW)
@@ -56,6 +57,8 @@ class SettingsDialog(private val app: DesktopApp) {
         val sections = linkedMapOf(
             "Lyrics" to ("lyrics" to scroll(lyricAppearance())),
             "Appearance" to ("wave" to scroll(appearance())),
+            "Window" to ("mini" to scroll(windowSettings())),
+            "Performance" to ("settings" to scroll(performance())),
             "Sources" to ("sources" to scroll(sourceLayout)),
             "Lyrics & sync" to ("sync" to timingPage),
             "Advanced" to ("settings" to scroll(advanced())),
@@ -66,7 +69,6 @@ class SettingsDialog(private val app: DesktopApp) {
         val choices = box(BoxLayout.Y_AXIS).apply {
             background = Color(20, 20, 20)
             border = EmptyBorder(20, 13, 14, 13)
-            preferredSize = Dimension(197, 1)
         }
         val brand = JPanel(FlowLayout(FlowLayout.LEFT, 8, 0)).apply {
             isOpaque = false
@@ -106,16 +108,9 @@ class SettingsDialog(private val app: DesktopApp) {
             choices.add(Box.createVerticalStrut(3))
         }
         cards.showCard(currentPage)
-        val header = JPanel(BorderLayout()).apply {
-            isOpaque = false
-            border = EmptyBorder(2, 0, 0, 5)
-            add(chrome.buttons, BorderLayout.EAST)
-        }
-        chrome.dragFrom(header, choices, brand, title, *brand.components)
-        val body = JPanel(BorderLayout()).apply {
-            isOpaque = false
-            add(header, BorderLayout.NORTH)
-            add(cards, BorderLayout.CENTER)
+        val navigationScroll = scroll(choices).apply {
+            preferredSize = Dimension(187, 1)
+            horizontalScrollBarPolicy = ScrollPaneConstants.HORIZONTAL_SCROLLBAR_NEVER
         }
         return object : JPanel(BorderLayout()) {
             override fun paintComponent(graphics: Graphics) {
@@ -126,8 +121,8 @@ class SettingsDialog(private val app: DesktopApp) {
                 }
             }
         }.apply {
-            add(choices, BorderLayout.WEST)
-            add(body, BorderLayout.CENTER)
+            add(navigationScroll, BorderLayout.WEST)
+            add(cards, BorderLayout.CENTER)
         }
     }
 
@@ -151,7 +146,7 @@ class SettingsDialog(private val app: DesktopApp) {
         val size = JPanel(BorderLayout(0, 3)).apply {
             isOpaque = false
             border = EmptyBorder(10, 13, 11, 14)
-            add(rowLabel("Lyric size", "Adjust the size of lead lyrics, romanization and backing vocals."), BorderLayout.NORTH)
+            add(rowLabel("Lyric size", "Scale lead lyrics, romanization and backing vocals."), BorderLayout.NORTH)
             add(scale, BorderLayout.CENTER)
             add(value, BorderLayout.SOUTH)
         }
@@ -179,12 +174,63 @@ class SettingsDialog(private val app: DesktopApp) {
             "Choose how the current track’s artwork colors the player.")
         row(visuals, "Reduce motion", checkbox(v.reduceMotion) { on -> app.change { it.copy(reduceMotion = on) } })
         val layout = group(this, "Player layout")
+        row(layout, "Show cover art", checkbox(v.showCoverArt) { on -> app.change { it.copy(showCoverArt = on) } },
+            "Hide artwork and give the lyrics more space. Background colors stay available.")
+        row(layout, "Layout", select(PlayerLayout.entries.map { it.label }, v.playerLayout.label) { choice ->
+            app.change { it.copy(playerLayout = PlayerLayout.entries.first { layout -> layout.label == choice }) }
+        }, "Adaptive moves the cover above the lyrics in smaller windows. Stacked keeps it there.")
         row(layout, "Fullscreen listening layout", checkbox(v.fullscreenStage) { on -> app.change { it.copy(fullscreenStage = on) } })
         row(layout, "Show Up Next", checkbox(v.showUpNext) { on -> app.change { it.copy(showUpNext = on) } })
         row(layout, "Cover stage", checkbox(v.coverStage) { on -> app.change { it.copy(coverStage = on) } })
         row(layout, "Cover on the right", checkbox(v.coverRight) { on -> app.change { it.copy(coverRight = on) } })
-        row(layout, "Show lyrics credits", checkbox(v.credits) { on -> app.change { it.copy(credits = on) } })
-        row(layout, "Always on top", checkbox(v.alwaysOnTop) { on -> app.change { it.copy(alwaysOnTop = on) } })
+        row(layout, "Show lyrics source details", checkbox(v.credits) { on -> app.change { it.copy(credits = on) } },
+            "Show extra source and timing details in the player footer. Required credits appear with the lyrics.")
+    }
+
+    private fun performance(): JPanel = page().apply {
+        val v = app.settings.value
+        heading(this, "Performance")
+        val presets = group(this, "Hardware presets")
+        val selected = PerformancePreset.entries.firstOrNull { it.matches(v) }?.label ?: "Custom"
+        row(presets, "Preset", select(listOf("Custom") + PerformancePreset.entries.map { it.label }, selected) { choice ->
+            PerformancePreset.entries.firstOrNull { it.label == choice }?.let { preset ->
+                app.change { preset.applyTo(it) }
+                refreshContent()
+            }
+        }, "Quality keeps all effects. Balanced reduces effects. Low power uses a still background and less motion.")
+        val rendering = group(this, "Rendering")
+        row(rendering, "Frame rate limit", select(frameRateOptions.map { "$it FPS" },
+            "${v.animationFps} FPS") { choice ->
+            app.change { it.copy(frameRateLimit = choice.substringBefore(' ').toInt()) }
+            refreshContent()
+        }, "Higher limits allow smoother motion on high-refresh displays when the hardware can keep up.")
+        row(rendering, "Rendering resolution", select(renderScaleOptions.reversed().map { "$it%" },
+            "${(v.resolutionScale * 100).roundToInt()}%") { choice ->
+            app.change { it.copy(renderScale = choice.removeSuffix("%").toInt()) }
+            refreshContent()
+        }, "100% matches your display’s pixel density. 125% and 150% sharpen animated lyrics and use more processing power.")
+    }
+
+    private fun refreshContent() {
+        dialog.contentPane = content()
+        dialog.revalidate()
+        dialog.repaint()
+    }
+
+    private fun windowSettings(): JPanel = page().apply {
+        val v = app.settings.value
+        heading(this, "Window")
+        val window = group(this, "Main window")
+        row(window, "Remember window placement", checkbox(v.rememberWindow) { on -> app.change { it.copy(rememberWindow = on) } },
+            "Restore the last size, position, and maximized state when the app opens.")
+        row(window, "Always on top", checkbox(v.alwaysOnTop) { on -> app.change { it.copy(alwaysOnTop = on) } },
+            "Keep the player above other windows.")
+        val mini = group(this, "Mini player")
+        row(mini, "Mini player on top", checkbox(v.miniAlwaysOnTop) { on -> app.change { it.copy(miniAlwaysOnTop = on) } },
+            "Keep the mini player above other windows.")
+        row(mini, "Starting size", select(MiniSize.entries.map { it.label }, v.miniSize.label) { choice ->
+            app.change { it.copy(miniSize = MiniSize.entries.first { size -> size.label == choice }) }
+        }, "Set the size used when switching to the mini player with Ctrl+M.")
     }
 
     private fun timing(): JPanel = page().apply {
@@ -345,13 +391,13 @@ class SettingsDialog(private val app: DesktopApp) {
         row(sourceLayout, "Custom HTTP source", button("Add source") { editCustom(null) })
         row(sourceLayout, "Spicy Lyrics publishable key", button(if (config.clientKey.isBlank()) "Set key" else "Change key") {
             val key = JPasswordField(config.clientKey, 26)
-            val keyPanel = page().apply { add(textLabel("Enter an sl_pk_ client key.")); add(key) }
+            val keyPanel = page().apply { add(textLabel("Enter an sl_pk_ client key. Leave blank to use the built-in public key.")); add(key) }
             if (sheets.confirm(dialog, "Spicy Lyrics API", keyPanel, "Save")) {
                 val value = String(key.password).trim()
-                if (value.isNotEmpty() && !value.startsWith("sl_pk_")) app.message("Use a publishable key beginning with sl_pk_.")
+                if (SpicyLyricsKey.check(value) !is SpicyLyricsKey.Check.Ok && value.isNotEmpty()) app.message("Use a valid publishable key beginning with sl_pk_.")
                 else { app.change(true) { it.copy(clientKey = value) }; sourceRows() }
             }
-        })
+        }, "The built-in public key is used automatically unless you supply your own.")
         sourceLayout.revalidate()
         sourceLayout.repaint()
     }

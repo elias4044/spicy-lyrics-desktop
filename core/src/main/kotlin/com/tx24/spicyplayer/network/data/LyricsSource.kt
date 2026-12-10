@@ -13,6 +13,8 @@ import javax.inject.Inject
 import javax.inject.Singleton
 
 private val STAMPS = Regex("""\[[^\]]*]""")
+private val FEATURE = Regex("""\s*[\[(](?:feat(?:uring)?|ft)\.?\s+[^)\]]+[)\]]$""", RegexOption.IGNORE_CASE)
+private val ARTIST_CREDIT = Regex("""\s+(?:feat(?:uring)?|ft)\.?\s+|[,;]""", RegexOption.IGNORE_CASE)
 
 @Singleton
 class LyricsSource @Inject constructor(
@@ -33,13 +35,12 @@ class LyricsSource @Inject constructor(
 
     override suspend fun fetch(request: LyricsLookupRequest): ProviderResult {
         return try {
+            if (request.durationSeconds <= 0) return searchFallback(request)
             val response = lyricsService.getSongLyrics(
                 request.artist,
                 request.title,
-                // A fetch-ahead queue entry has no album or length. LRCLIB rejects duration=0,
-                // so leave unknown fields out instead.
                 request.album.takeIf { it.isNotBlank() },
-                request.durationSeconds.takeIf { it > 0 },
+                request.durationSeconds,
             )
             // An instrumental is a record with neither field filled in: no lyrics, not a broken answer.
             if (response.plainLyrics.isNullOrBlank() && response.syncedLyrics.isNullOrBlank()) {
@@ -113,9 +114,16 @@ class LyricsSource @Inject constructor(
 
     private suspend fun searchFallback(request: LyricsLookupRequest): ProviderResult {
         val candidates = lyricsService.searchSongLyrics(request.artist, request.title)
-        val match = chooseSearchResult(request, candidates) ?: return ProviderResult.Miss
+        val artist = primaryArtist(request.artist)
+        val title = request.title.replace(FEATURE, "").trim()
+        val match = chooseSearchResult(request, candidates) ?: if (artist != request.artist || title != request.title) {
+            chooseSearchResult(request, lyricsService.searchSongLyrics(artist, title))
+        } else null
+        if (match == null) return ProviderResult.Miss
         return ProviderResult.Hit(RemoteLyricsPayload(match.plainLyrics, match.syncedLyrics))
     }
+
+    private fun primaryArtist(artist: String) = artist.split(ARTIST_CREDIT, limit = 2).first().trim()
 
     /** Too little to be a song's lyrics: under three lines and eight words, for a song over a minute long. */
     fun thin(plain: String?, synced: String?, durationSeconds: Int): Boolean {
@@ -126,17 +134,33 @@ class LyricsSource @Inject constructor(
     }
 
     fun chooseSearchResult(request: LyricsLookupRequest, candidates: List<LrclibSearchEntry>): LrclibSearchEntry? {
-        val title = SpotifyTrackMatcher.normalize(request.title)
-        val artist = SpotifyTrackMatcher.normalize(request.artist)
-        return candidates.asSequence()
-            .filter { SpotifyTrackMatcher.normalize(it.trackName.orEmpty()) == title }
-            .filter { SpotifyTrackMatcher.normalize(it.artistName.orEmpty()) == artist }
-            .filter { it.duration != null && request.durationSeconds > 0 && kotlin.math.abs(it.duration - request.durationSeconds) <= 8 }
+        fun normalizedTitle(title: String) = SpotifyTrackMatcher.normalize(title.replace(FEATURE, ""))
+        fun albumMatches(entry: LrclibSearchEntry) = request.album.isNotBlank() &&
+            SpotifyTrackMatcher.normalize(entry.albumName.orEmpty()) == SpotifyTrackMatcher.normalize(request.album)
+        val exactArtist = SpotifyTrackMatcher.normalize(request.artist)
+        val primary = SpotifyTrackMatcher.normalize(primaryArtist(request.artist))
+        if (primary.isBlank()) return null
+        val matching = candidates
+            .filter { normalizedTitle(it.trackName.orEmpty()) == normalizedTitle(request.title) }
+            .filter {
+                val artist = it.artistName.orEmpty()
+                SpotifyTrackMatcher.normalize(artist) == exactArtist ||
+                    SpotifyTrackMatcher.normalize(primaryArtist(artist)) == primary &&
+                    (request.durationSeconds > 0 || albumMatches(it))
+            }
+            .filter {
+                val duration = it.duration ?: return@filter false
+                request.durationSeconds <= 0 || kotlin.math.abs(duration - request.durationSeconds) <= 8
+            }
+        val releases = if (request.durationSeconds > 0) matching else matching.filter(::albumMatches).ifEmpty { matching }
+        if (request.durationSeconds <= 0 && releases.isNotEmpty() &&
+            releases.maxOf { requireNotNull(it.duration) } - releases.minOf { requireNotNull(it.duration) } > 3) return null
+        return releases.asSequence()
             .filter { !it.syncedLyrics.isNullOrBlank() || !it.plainLyrics.isNullOrBlank() }
-            .filterNot { thin(it.plainLyrics, it.syncedLyrics, request.durationSeconds) }
-            .sortedWith(compareByDescending<LrclibSearchEntry> {
-                SpotifyTrackMatcher.normalize(it.albumName.orEmpty()) == SpotifyTrackMatcher.normalize(request.album)
-            }.thenBy { kotlin.math.abs(requireNotNull(it.duration) - request.durationSeconds) })
+            .filterNot { thin(it.plainLyrics, it.syncedLyrics, requireNotNull(it.duration).toInt()) }
+            .sortedWith(compareByDescending<LrclibSearchEntry>(::albumMatches).thenByDescending {
+                SpotifyTrackMatcher.normalize(it.artistName.orEmpty()) == exactArtist
+            }.thenBy { if (request.durationSeconds <= 0) 0.0 else kotlin.math.abs(requireNotNull(it.duration) - request.durationSeconds) })
             .firstOrNull()
     }
 }

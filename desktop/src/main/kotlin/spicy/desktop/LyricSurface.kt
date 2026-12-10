@@ -20,6 +20,8 @@ internal class LyricSurface(private val seek: (Long) -> Unit) {
     private var document: LyricsState.Ready? = null
     private var config = Settings()
     private var layout: LyricLayout? = null
+    private var requestedWidth = 0
+    private var resizedAt = 0L
     private var restingScroll = Float.NaN
     private var fromScroll = 0f
     private var toScroll = 0f
@@ -39,17 +41,22 @@ internal class LyricSurface(private val seek: (Long) -> Unit) {
     private var maximumScroll = 0f
     private var rowTops = FloatArray(0)
     private var viewport: BufferedImage? = null
+    private var edgeMask: BufferedImage? = null
+    private var fadeHeight = 0.0
     private val halo = LyricHalo()
     private val spring = SpringSimulation(0f, 1f, 1f)
-    private val blurCache = object : LinkedHashMap<Pair<LyricBox, Int>, BufferedImage>(16, .75f, true) {
-        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<Pair<LyricBox, Int>, BufferedImage>) = size > 27
+    private data class BlurredRows(val image: BufferedImage, val x: Int, val width: Int, val height: Int)
+
+    private val blurCache = object : LinkedHashMap<Pair<LyricBox, Int>, BlurredRows>(16, .75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<Pair<LyricBox, Int>, BlurredRows>) = size > 27
     }
 
     fun update(lyrics: LyricsState.Ready?, settings: Settings) {
         if (document !== lyrics || config.textScale != settings.textScale || config.style != settings.style ||
             config.romanization != settings.romanization || config.translation != settings.translation ||
             config.waitBubbles != settings.waitBubbles || config.leadLyricFont != settings.leadLyricFont ||
-            config.backingLyricFont != settings.backingLyricFont) {
+            config.backingLyricFont != settings.backingLyricFont || config.showCoverArt != settings.showCoverArt ||
+            config.playerLayout != settings.playerLayout || config.fullCover != settings.fullCover) {
             layout = null
             blurCache.clear()
             rowHover.clear()
@@ -97,7 +104,14 @@ internal class LyricSurface(private val seek: (Long) -> Unit) {
         val doc = document ?: return
         if (bounds.width < 30 || bounds.height < 24 || doc.lines.isEmpty()) return
         val frc = g.fontRenderContext
-        val measured = layout?.takeIf { it.width == bounds.width && it.frc == frc && it.mini == mini }
+        if (requestedWidth != bounds.width) {
+            requestedWidth = bounds.width
+            resizedAt = now
+        }
+        // Keep the shaped text while dragging; rebuild once the width settles.
+        val measured = layout?.takeIf {
+            (it.width == bounds.width || now - resizedAt < 120) && it.frc == frc && it.mini == mini
+        }
             ?: layoutLyrics(frc, doc, bounds.width, mini, config).also {
                 layout = it
                 rowTops = FloatArray(it.lines.size)
@@ -109,7 +123,8 @@ internal class LyricSurface(private val seek: (Long) -> Unit) {
         val bloom = config.style == "Bloom"
         val t = time - if (bloom) BloomMotion.POSITION_SHIFT_MS else 0.0
         var collapsed = 0f
-        for ((index, box) in measured.lines.withIndex()) {
+        for (index in measured.lines.indices) {
+            val box = measured.lines[index]
             rowTops[index] = box.top - collapsed
             if (box.isInterlude) {
                 val enter = smoothstep((t - box.line.startMs + 80) / 270)
@@ -135,7 +150,7 @@ internal class LyricSurface(private val seek: (Long) -> Unit) {
         val scroll = BloomMotion.scrollFor(next?.let { it.line.startMs - groupEnd } ?: 0L)
         val scrollAnchor = if (bloom && !mini && next != null && active != null &&
             t >= next.line.startMs - min(110, scroll.leadMs)) nextIndex else activeIndex
-        val dt = ((now - lastPaint) / 1000f).coerceIn(0f, .05f)
+        val dt = ((now - lastPaint) / 1000f).coerceIn(0f, .25f)
         val jumped = !lastPosition.isNaN() && abs(t - lastPosition) > 300 + (now - lastPaint)
         if (jumped) manualTarget = null
         val followTarget = if (autoPlain) {
@@ -195,12 +210,17 @@ internal class LyricSurface(private val seek: (Long) -> Unit) {
             presentation -> .43f
             else -> .31f
         }
-        val scaleX = g.transform.scaleX.coerceIn(1.0, 2.5)
-        val scaleY = g.transform.scaleY.coerceIn(1.0, 2.5)
+        val resolution = config.resolutionScale
+        val transform = g.transform
+        val scaleX = transform.scaleX * resolution
+        val scaleY = transform.scaleY * resolution
         val pixelWidth = ceil(bounds.width * scaleX).toInt()
         val pixelHeight = ceil(bounds.height * scaleY).toInt()
-        val image = viewport?.takeIf { it.width == pixelWidth && it.height == pixelHeight }
-            ?: BufferedImage(pixelWidth, pixelHeight, BufferedImage.TYPE_INT_ARGB_PRE).also { viewport = it }
+        val image = viewport?.takeIf {
+            it.width >= pixelWidth && it.height >= pixelHeight &&
+                it.width <= pixelWidth + 127 && it.height <= pixelHeight + 127
+        } ?: BufferedImage((pixelWidth + 63) / 64 * 64, (pixelHeight + 63) / 64 * 64,
+            BufferedImage.TYPE_INT_ARGB_PRE).also { viewport = it }
         val canvas = image.createGraphics()
         canvas.composite = AlphaComposite.Clear
         canvas.fillRect(0, 0, pixelWidth, pixelHeight)
@@ -208,8 +228,9 @@ internal class LyricSurface(private val seek: (Long) -> Unit) {
         canvas.quality()
         canvas.scale(pixelWidth / bounds.width.toDouble(), pixelHeight / bounds.height.toDouble())
         val haloCanvas = if (timed && config.lyricGlow) halo.begin(bounds.width, bounds.height) else null
-        val haloProjection = haloCanvas?.let { AffineTransform(it.transform).apply { concatenate(canvas.transform.createInverse()) } }
-        var paintedGlow = false
+        val light = haloCanvas?.let {
+            HaloLight(it, it.transform.apply { concatenate(canvas.transform.createInverse()) })
+        }
         val clickable = mutableListOf<Pair<Rectangle, Long>>()
         val low = min(restingScroll, fromScroll) - focusY - 200
         val high = max(restingScroll, toScroll) + bounds.height - focusY + 80
@@ -307,15 +328,13 @@ internal class LyricSurface(private val seek: (Long) -> Unit) {
                 amount
             } else 0.0
             val flames = if (live && bloom && !config.reduceMotion) HashMap<HeldWord, BloomMotion.Flame>() else null
-            val light = if (haloCanvas != null && haloProjection != null && (live || tone > .05 || box.isInterlude))
-                HaloLight(haloCanvas, haloProjection)
-            else null
+            val rowLight = light.takeIf { live || tone > .05 || box.isInterlude }
             when {
-                box.isInterlude -> paintDots(layer, box, sinceStart, visibility, bounds.width, bloom, light)
+                box.isInterlude -> paintDots(layer, box, sinceStart, visibility, bounds.width, bloom, rowLight)
                 whole && timed && !line.untimed && (singing || after && tone > .015) -> {
                     val progress = (sinceStart / (box.sungEnd - line.startMs).coerceAtLeast(1)).coerceIn(0.0, 1.0)
                     val amount = if (after) tone else 1.0
-                    paintLineWipe(layer, box, progress, dim * visibility, (dim + (bright - dim) * amount) * visibility, light)
+                    paintLineWipe(layer, box, progress, dim * visibility, (dim + (bright - dim) * amount) * visibility, rowLight)
                 }
                 live -> {
                     val fade = box.size * BloomMotion.FADE_EM
@@ -326,7 +345,7 @@ internal class LyricSurface(private val seek: (Long) -> Unit) {
                         for (piece in row.pieces) {
                             val fill = edges?.get(p)
                             paintWord(layer, row, piece, box, t, fill, amount, dim * visibility,
-                                (dim + (bright - dim) * amount) * visibility, flames, light)
+                                (dim + (bright - dim) * amount) * visibility, flames, rowLight)
                             p++
                         }
                     }
@@ -339,12 +358,12 @@ internal class LyricSurface(private val seek: (Long) -> Unit) {
                     // Crossfade focus without dropping the soft mask the moment a line changes.
                     val focus = if (springWords && before) wordFocus else tone
                     val sharp = if (blur == 0) 1.0 else max(focus, hover)
-                    if (sharp > .01) paintRows(layer, box, bounds.width, alpha * visibility * sharp, 0)
-                    if (sharp < .99) paintRows(layer, box, bounds.width, alpha * visibility * (1 - sharp), blur)
-                    if (light != null && tone > .02 && !line.untimed) {
+                    if (sharp > .01) paintRows(layer, box, alpha * visibility * sharp, 0)
+                    if (sharp < .99) paintRows(layer, box, alpha * visibility * (1 - sharp), blur)
+                    if (rowLight != null && tone > .02 && !line.untimed) {
                         for (row in box.rows) {
                             val text = row.layout.getOutline(AffineTransform.getTranslateInstance(row.x.toDouble(), row.baseline.toDouble()))
-                            light.paint(layer, text, Color.WHITE.alpha(.59 * tone * visibility))
+                            rowLight.paint(layer, text, Color.WHITE.alpha(.59 * tone * visibility))
                         }
                     }
                 }
@@ -359,16 +378,17 @@ internal class LyricSurface(private val seek: (Long) -> Unit) {
                     row.layout.draw(layer, row.x, row.baseline)
                 }
             }
-            paintedGlow = paintedGlow || light?.painted == true
             layer.dispose()
         }
         if (haloCanvas != null) {
             haloCanvas.dispose()
-            if (paintedGlow) halo.composite(canvas, bounds.width, bounds.height)
+            light?.ink?.let { halo.composite(canvas, bounds.width, bounds.height, it) }
         }
-        fadeEdges(canvas, bounds.width, bounds.height)
+        canvas.transform = AffineTransform()
+        fadeEdges(canvas, pixelWidth, pixelHeight, min(70.0, bounds.height * .28) * pixelHeight / bounds.height)
         canvas.dispose()
-        g.drawImage(image, bounds.x, bounds.y, bounds.width, bounds.height, null)
+        g.drawImage(image, bounds.x, bounds.y, bounds.x + bounds.width, bounds.y + bounds.height,
+            0, 0, pixelWidth, pixelHeight, null)
         hits = clickable
     }
 
@@ -386,30 +406,44 @@ internal class LyricSurface(private val seek: (Long) -> Unit) {
         }
     }
 
-    private fun fadeEdges(g: Graphics2D, width: Int, height: Int) {
-        val edge = min(70f, height * .28f)
+    private fun fadeEdges(g: Graphics2D, width: Int, height: Int, edge: Double) {
+        val rows = ceil(edge).toInt()
+        val mask = edgeMask?.takeIf { it.width == width && fadeHeight == edge }
+            ?: BufferedImage(width, rows, BufferedImage.TYPE_INT_ARGB_PRE).also { image ->
+                image.createGraphics().useGraphics {
+                    it.paint = LinearGradientPaint(0f, 0f, 0f, edge.toFloat(), maskStops, maskColors)
+                    it.fillRect(0, 0, width, rows)
+                }
+                edgeMask = image
+                fadeHeight = edge
+            }
         g.composite = AlphaComposite.DstIn
-        g.paint = LinearGradientPaint(0f, 0f, 0f, edge, maskStops, maskColors)
-        g.fillRect(0, 0, width, ceil(edge).toInt())
-        g.paint = LinearGradientPaint(0f, height.toFloat(), 0f, height - edge, maskStops, maskColors)
-        g.fillRect(0, floor(height - edge).toInt(), width, ceil(edge).toInt())
+        g.drawImage(mask, 0, 0, null)
+        g.drawImage(mask, 0, height, width, height - rows, 0, 0, width, rows, null)
     }
 
-    private fun paintRows(g: Graphics2D, box: LyricBox, width: Int, alpha: Double, blur: Int) {
+    private fun paintRows(g: Graphics2D, box: LyricBox, alpha: Double, blur: Int) {
         if (alpha < .012) return
         if (blur > 0 && box.inkHeight < 460 && box.rows.isNotEmpty()) {
-            val image = blurCache.getOrPut(box to blur) {
-                val source = BufferedImage(width, ceil(box.inkHeight + 32).toInt(), BufferedImage.TYPE_INT_ARGB_PRE)
+            val cached = blurCache.getOrPut(box to blur) {
+                val left = floor(box.rows.minOf { it.x + it.layout.bounds.minX }).toInt() - blur - 2
+                val right = ceil(box.rows.maxOf { it.x + it.layout.bounds.maxX }).toInt() + blur + 2
+                val width = right - left
+                val height = ceil(box.inkHeight + 32).toInt()
+                // Large blur kernels can work on a smaller mask with no loss of sharp lyric detail.
+                val step = if (blur >= 4) 2 else 1
+                val source = BufferedImage((width + step - 1) / step, (height + step - 1) / step, BufferedImage.TYPE_INT_ARGB_PRE)
                 source.createGraphics().apply {
                     quality()
+                    scale(1.0 / step, 1.0 / step)
                     color = Color.WHITE
-                    for (row in box.rows) row.layout.draw(this, row.x, row.baseline + 16)
+                    for (row in box.rows) row.layout.draw(this, row.x - left, row.baseline + 16)
                     dispose()
                 }
-                blurImage(source, blur)
+                BlurredRows(blurImage(source, blur.toDouble() / step), left, source.width * step, source.height * step)
             }
             g.composite = AlphaComposite.SrcOver.derive(alpha.toFloat())
-            g.drawImage(image, 0, -16, null)
+            g.drawImage(cached.image, cached.x, -16, cached.width, cached.height, null)
             g.composite = AlphaComposite.SrcOver
         } else {
             g.color = Color.WHITE.alpha(alpha)
@@ -488,12 +522,21 @@ internal class LyricSurface(private val seek: (Long) -> Unit) {
         val word = piece.word
         val duration = (word.endMs - word.startMs).coerceAtLeast(1)
         val elapsed = t - word.startMs
+        if (elapsed <= 0) {
+            val parent = g.transform
+            g.translate(row.x.toDouble(), row.baseline.toDouble())
+            g.color = Color.WHITE.alpha(dim)
+            g.fill(piece.glyphs.shape)
+            g.transform = parent
+            return
+        }
         val parent = g.transform
         val size = if (secondary) box.size * .49 else box.size.toDouble() / if (box.isBackground) .75 else 1.0
         val reduced = config.reduceMotion
         val pose = SpringLyricsMotion.pose(SpringLyricsMotion.Kind.Word, elapsed, duration, reduced)
         g.translate(row.x.toDouble(), row.baseline.toDouble())
-        g.translate(0.0, pose.lift * size * effect * smoothstep(elapsed / 95))
+        val lift = pose.lift * size * effect * smoothstep(elapsed / 95)
+        g.translate(0.0, lift)
         fun emit(glyph: GlyphSlice, progress: Double, glow: Double) {
             g.paint = springFill(glyph, progress, dim, bright)
             g.fill(glyph.shape)
@@ -568,9 +611,10 @@ internal class LyricSurface(private val seek: (Long) -> Unit) {
         g.transform = original
     }
 
-    private fun blurImage(source: BufferedImage, radius: Int): BufferedImage {
-        val kernel = FloatArray(radius * 2 + 1) { index ->
-            val x = (index - radius) / (radius * .53)
+    private fun blurImage(source: BufferedImage, radius: Double): BufferedImage {
+        val taps = ceil(radius).toInt()
+        val kernel = FloatArray(taps * 2 + 1) { index ->
+            val x = (index - taps) / (radius * .53)
             exp(-.5 * x * x).toFloat()
         }
         val sum = kernel.sum()

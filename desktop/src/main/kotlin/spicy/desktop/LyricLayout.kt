@@ -83,7 +83,7 @@ internal fun layoutLyrics(frc: FontRenderContext, doc: LyricsState.Ready, width:
     val base = when {
         mini -> (width * .068f).coerceIn(22f, 36f)
         doc.lyricsType == LyricsType.Static -> (width * .05f).coerceIn(12.8f, 40f)
-        else -> (width * .07f).coerceIn(29.6f, 56f)
+        else -> (width * .07f).coerceIn(18f, 56f)
     } * settings.textScale / 100
     val hasDuet = doc.lines.any { it.role == LineRole.LEAD && it.oppositeAligned }
     val gap = if (settings.style == "Bloom") BloomMotion.GAP_EM else BloomMotion.SPRING_GAP_EM

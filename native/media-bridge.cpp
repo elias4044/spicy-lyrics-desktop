@@ -13,6 +13,7 @@
 #include <winrt/Windows.Storage.Streams.h>
 #include <winrt/Windows.Security.Cryptography.h>
 #include <chrono>
+#include <cwctype>
 #include <iostream>
 #include <map>
 #include <string>
@@ -39,7 +40,7 @@ void flag(JsonObject const& o, wchar_t const* key, bool value) {
 }
 
 hstring artwork(IRandomAccessStream const& stream) {
-    if (!stream || stream.Size() == 0 || stream.Size() > 2'000'000) return {};
+    if (!stream || stream.Size() == 0 || stream.Size() > 4 * 1024 * 1024) return {};
     DataReader reader(stream.GetInputStreamAt(0));
     auto loaded = reader.LoadAsync(static_cast<uint32_t>(stream.Size())).get();
     if (loaded == 0) return {};
@@ -63,17 +64,29 @@ class Bridge {
     Media file;
     std::map<std::wstring, Cached> cache;
 
-    Session select(hstring const& id) {
+    Session select(hstring const& id, hstring const& skip = {}) {
         if (!manager) return nullptr;
-        if (id.empty()) {
+        if (id.empty() || id == L"spotify") {
+            auto eligible = [&id, &skip](Session const& session) {
+                if (!session || session.SourceAppUserModelId() == skip) return false;
+                if (id.empty()) return true;
+                std::wstring name(session.SourceAppUserModelId());
+                for (auto& ch : name) ch = static_cast<wchar_t>(std::towlower(ch));
+                return name.find(L"spotify") != std::wstring::npos;
+            };
+            auto playing = [](Session const& session) {
+                return session.GetPlaybackInfo().PlaybackStatus() ==
+                    GlobalSystemMediaTransportControlsSessionPlaybackStatus::Playing;
+            };
             auto current = manager.GetCurrentSession();
-            if (current && current.GetPlaybackInfo().PlaybackStatus() ==
-                GlobalSystemMediaTransportControlsSessionPlaybackStatus::Playing) return current;
+            if (eligible(current) && playing(current)) return current;
+            Session fallback = skip.empty() && eligible(current) ? current : nullptr;
             for (auto const& session : manager.GetSessions()) {
-                if (session.GetPlaybackInfo().PlaybackStatus() ==
-                    GlobalSystemMediaTransportControlsSessionPlaybackStatus::Playing) return session;
+                if (!eligible(session)) continue;
+                if (playing(session)) return session;
+                if (skip.empty() && !fallback) fallback = session;
             }
-            return current;
+            return fallback;
         }
         for (auto const& session : manager.GetSessions()) {
             if (session.SourceAppUserModelId() == id) return session;
@@ -86,6 +99,25 @@ class Bridge {
         str(result, L"artist", media.artist);
         str(result, L"album", media.album);
         if (cover) str(result, L"cover", media.cover);
+    }
+
+    Media const& readMedia(Session const& session, bool cover, bool fresh) {
+        auto& entry = cache[std::wstring(session.SourceAppUserModelId())];
+        auto now = steady_clock::now();
+        if (now - entry.checked > 450ms || cover || fresh) {
+            auto props = session.TryGetMediaPropertiesAsync().get();
+            entry.checked = now;
+            if (props) {
+                auto& data = entry.media;
+                if (data.title != props.Title() || data.artist != props.Artist() || data.album != props.AlbumTitle()) {
+                    data = {props.Title(), props.Artist(), props.AlbumTitle(), {}};
+                }
+                if (cover && props.Thumbnail()) {
+                    try { data.cover = artwork(props.Thumbnail().OpenReadAsync().get()); } catch (...) {}
+                }
+            } else entry.media = {};
+        }
+        return entry.media;
     }
 
     std::wstring mci(std::wstring const& command) {
@@ -135,24 +167,16 @@ class Bridge {
         }
         auto session = select(id);
         if (!session) return result;
-        auto app = session.SourceAppUserModelId();
-        auto& entry = cache[std::wstring(app)];
-        auto now = steady_clock::now();
-        if (now - entry.checked > 850ms || cover) {
-            auto props = session.TryGetMediaPropertiesAsync().get();
-            entry.checked = now;
-            if (props) {
-                auto& data = entry.media;
-                if (data.title != props.Title() || data.artist != props.Artist() || data.album != props.AlbumTitle()) {
-                    data = {props.Title(), props.Artist(), props.AlbumTitle(), {}};
-                }
-                if (cover && data.cover.empty() && props.Thumbnail()) {
-                    try { data.cover = artwork(props.Thumbnail().OpenReadAsync().get()); } catch (...) {}
-                }
+        auto fresh = request.GetNamedBoolean(L"fresh", false);
+        auto media = &readMedia(session, cover, fresh);
+        if (media->title.empty() && (id.empty() || id == L"spotify")) {
+            if (auto alternative = select(id, session.SourceAppUserModelId())) {
+                session = alternative;
+                media = &readMedia(session, cover, fresh);
             }
         }
-        metadata(result, entry.media, cover);
-        str(result, L"id", app);
+        metadata(result, *media, cover);
+        str(result, L"id", session.SourceAppUserModelId());
         auto timeline = session.GetTimelineProperties();
         auto playback = session.GetPlaybackInfo();
         auto control = playback.Controls();
@@ -169,6 +193,7 @@ class Bridge {
         num(result, L"position", (std::max)(0LL, position));
         num(result, L"duration", (std::max)(0LL, end - start));
         num(result, L"age", hasClock ? (std::max)(0LL, age) : 0);
+        num(result, L"sample", duration_cast<milliseconds>(updated.time_since_epoch()).count());
         num(result, L"rate", speed);
         flag(result, L"clock", hasClock);
         flag(result, L"playing", playing);

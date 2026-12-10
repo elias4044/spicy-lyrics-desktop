@@ -1,5 +1,6 @@
 package spicy.desktop
 
+import com.jetbrains.JBR
 import java.awt.Component
 import java.awt.Cursor
 import java.awt.Dimension
@@ -21,22 +22,54 @@ import javax.swing.JPanel
 import javax.swing.RootPaneContainer
 import java.awt.FlowLayout
 import java.awt.geom.RoundRectangle2D
+import kotlin.math.ceil
+
+internal const val WINDOW_CORNER_DIAMETER = 26.0
+
+/** Lets Windows own moving, resizing and caption controls while Swing paints the header. */
+internal class NativeTitleBar private constructor(
+    private val bar: com.jetbrains.WindowDecorations.CustomTitleBar,
+) {
+    val rightInset: Int get() = ceil(bar.rightInset.toDouble()).toInt().takeIf { it > 0 } ?: CAPTION_WIDTH
+
+    fun resize(height: Int) {
+        if (bar.height != height.toFloat()) bar.height = height.toFloat()
+    }
+
+    companion object {
+        private const val CAPTION_WIDTH = 120
+
+        fun attach(frame: Frame): NativeTitleBar? {
+            if (!System.getProperty("os.name").startsWith("Windows")) return null
+            val decorations = JBR.getWindowDecorations() ?: return null
+            val bar = decorations.createCustomTitleBar().apply {
+                height = 57f
+                putProperty("controls.dark", true)
+                putProperty("controls.width", CAPTION_WIDTH)
+            }
+            decorations.setCustomTitleBar(frame, bar)
+            return NativeTitleBar(bar)
+        }
+    }
+}
 
 /** Shared title bar behavior for the player and its dialogs. */
 internal class WindowChrome(
     private val window: Window,
     private val theme: () -> CoverTheme,
-    resizable: Boolean = true,
+    resizable: Boolean = window is Frame,
     private val canMaximize: () -> Boolean = { true },
+    private val native: Boolean = false,
 ) {
     private val frame = window as? Frame
     private var restoreBounds: Rectangle? = null
     var fullscreen = false
-        set(value) { field = value; buttons.isVisible = !value; updateShape(); edge.repaint() }
+        set(value) { field = value; buttons.isVisible = !value && !native; updateShape(); edge.repaint() }
     val maximized get() = restoreBounds != null || frame?.let { it.extendedState and Frame.MAXIMIZED_BOTH != 0 } == true
     private val maximize = caption("maximize", "Maximize") { toggleMaximized() }
     val buttons = JPanel(FlowLayout(FlowLayout.RIGHT, 0, 0)).apply {
         isOpaque = false
+        isVisible = !native
         if (frame != null) {
             add(caption("minimize", "Minimize") { frame.extendedState = frame.extendedState or Frame.ICONIFIED })
             add(maximize)
@@ -46,20 +79,22 @@ internal class WindowChrome(
     private val edge = ResizeBorder()
 
     init {
-        if (resizable) (window as RootPaneContainer).glassPane = edge.apply { isVisible = true }
+        if (resizable && !native) (window as RootPaneContainer).glassPane = edge.apply { isVisible = true }
         window.addComponentListener(object : ComponentAdapter() {
             override fun componentResized(event: ComponentEvent) = updateShape()
             override fun componentShown(event: ComponentEvent) = updateShape()
         })
-        frame?.addWindowStateListener { updateShape() }
+        frame?.addWindowStateListener { refresh() }
     }
 
     private fun updateShape() {
+        if (native) return
         if (window.width <= 0 || window.height <= 0) return
         if (!window.graphicsConfiguration.device.isWindowTranslucencySupported(GraphicsDevice.WindowTranslucency.PERPIXEL_TRANSPARENT)) return
         val rounded = !fullscreen && !maximized && window.graphicsConfiguration.device.fullScreenWindow != window
         runCatching {
-            window.shape = if (rounded) RoundRectangle2D.Double(0.0, 0.0, window.width.toDouble(), window.height.toDouble(), 26.0, 26.0)
+            window.shape = if (rounded) RoundRectangle2D.Double(0.0, 0.0, window.width.toDouble(), window.height.toDouble(),
+                WINDOW_CORNER_DIAMETER, WINDOW_CORNER_DIAMETER)
             else null
         }
     }
@@ -70,6 +105,10 @@ internal class WindowChrome(
         }
 
     fun refresh() {
+        if (native) {
+            frame?.isResizable = canMaximize()
+            return
+        }
         maximize.symbol = if (maximized) "restore" else "maximize"
         val name = if (maximized) "Restore window" else "Maximize"
         maximize.toolTipText = name
@@ -82,6 +121,10 @@ internal class WindowChrome(
     fun toggleMaximized(point: Point = Point(window.x + window.width / 2, window.y + 25)) {
         val host = frame ?: return
         if (fullscreen || !canMaximize()) return
+        if (native) {
+            host.extendedState = if (maximized) Frame.NORMAL else Frame.MAXIMIZED_BOTH
+            return
+        }
         val old = restoreBounds
         when {
             old != null -> {
@@ -98,6 +141,7 @@ internal class WindowChrome(
     }
 
     fun dragFrom(vararg components: Component) {
+        if (native) return
         val move = object : MouseAdapter() {
             private var origin: Point? = null
             private var within = Point()

@@ -4,15 +4,18 @@ import com.tx24.spicyplayer.lyrics.LyricsState
 import java.awt.AlphaComposite
 import java.awt.Color
 import java.awt.Cursor
+import java.awt.Frame
 import java.awt.GradientPaint
 import java.awt.Graphics
 import java.awt.Graphics2D
 import java.awt.Rectangle
+import java.awt.RenderingHints
+import java.awt.event.HierarchyEvent
 import java.awt.event.MouseAdapter
 import java.awt.event.MouseEvent
 import java.awt.image.BufferedImage
 import javax.swing.JComponent
-import javax.swing.Timer
+import javax.swing.SwingUtilities
 import kotlin.math.*
 
 class Stage(
@@ -34,9 +37,11 @@ class Stage(
     var settings = Settings()
         set(value) {
             val changed = field.fullCover != value.fullCover || field.coverStage != value.coverStage ||
-                field.coverRight != value.coverRight
+                field.coverRight != value.coverRight || field.playerLayout != value.playerLayout ||
+                field.showCoverArt != value.showCoverArt
             field = value
             if (changed) reveal.enter()
+            wake()
         }
     var presentation = false
         set(value) {
@@ -68,6 +73,10 @@ class Stage(
         set(value) {
             if (field === value) return
             field = value
+            coverLayer = null
+            coverSource = null
+            coverStageLayer = null
+            coverStageSource = null
             scene?.setCover(value)
             wake()
         }
@@ -82,19 +91,30 @@ class Stage(
     private val returnToLine = PlayerButton("Back to current line", "sync", { scene?.theme ?: CoverTheme.Neutral },
         prominent = true, size = 32) { resetScroll() }.apply { isVisible = false }
     private var coverHit = Rectangle()
-    private var lastEvent = 0L
-    private var lastRepaint = 0L
+    private var animateUntil = 0L
     private var trackShownAt = 0L
     private var titleLayer: BufferedImage? = null
-    private val timer = Timer(16) {
+    private var coverLayer: BufferedImage? = null
+    private var coverSource: BufferedImage? = null
+    private var coverStageLayer: BufferedImage? = null
+    private var coverStageSource: BufferedImage? = null
+    private val frameClock = FrameClock(::animateFrame)
+
+    private fun animateFrame() {
+        if (!canAnimate()) {
+            frameClock.stop()
+            return
+        }
         val now = nowMs()
-        val animateLyrics = playing && (mini || !settings.fullCover) ||
-            loading && !settings.reduceMotion || now - lastEvent < 5_000
-        val animateBackground = artwork != null && !settings.reduceMotion && settings.background == "Motion"
-        val minimumInterval = if (animateLyrics && !settings.reduceMotion) 0 else 29
-        if (isShowing && (animateLyrics || animateBackground) && now - lastRepaint >= minimumInterval) {
-            lastRepaint = now
-            repaintScene()
+        val background = scene
+        when {
+            background != null && background.isAnimating(settings, now) -> {
+                background.requestFrame()
+                repaintScene()
+            }
+            playing && track != null && (!settings.reduceMotion || lyrics != null) ||
+                loading && !settings.reduceMotion || notification != null || now < animateUntil -> repaint()
+            else -> frameClock.stop()
         }
     }
 
@@ -102,11 +122,22 @@ class Stage(
         isOpaque = false
         isFocusable = true
         layout = null
+        addComponentListener(object : java.awt.event.ComponentAdapter() {
+            override fun componentResized(event: java.awt.event.ComponentEvent) = wake()
+        })
+        addHierarchyListener { event ->
+            if (event.changeFlags and HierarchyEvent.SHOWING_CHANGED.toLong() != 0L) {
+                if (isShowing) wake() else frameClock.stop()
+            }
+        }
         add(returnToLine)
         toolTipText = ""
         addMouseWheelListener { event ->
             if ((!settings.fullCover || mini) && !lyrics?.lines.isNullOrEmpty() &&
-                surface.wheel(event.point, event.preciseWheelRotation, nowMs())) wake()
+                surface.wheel(event.point, event.preciseWheelRotation, nowMs())) {
+                animateUntil = nowMs() + 5_000
+                wake()
+            }
         }
         addMouseListener(object : MouseAdapter() {
             override fun mouseClicked(event: MouseEvent) {
@@ -177,9 +208,16 @@ class Stage(
         if (settings.fullCover) "Show lyrics" else "Show cover"
     } else null
 
-    override fun addNotify() { super.addNotify(); timer.start() }
-    override fun removeNotify() { timer.stop(); super.removeNotify() }
-    fun wake() { lastEvent = nowMs(); repaintScene() }
+    override fun removeNotify() { frameClock.stop(); super.removeNotify() }
+
+    private fun canAnimate() = isShowing &&
+        ((SwingUtilities.getWindowAncestor(this) as? Frame)?.extendedState ?: 0) and Frame.ICONIFIED == 0
+
+    fun wake() {
+        animateUntil = max(animateUntil, nowMs() + 1_200)
+        if (canAnimate()) frameClock.start(settings.animationFps)
+        repaintScene()
+    }
     fun resetScroll() { surface.reset(); returnToLine.isVisible = false; wake() }
     internal fun notify(message: String) {
         notification = message
@@ -202,19 +240,21 @@ class Stage(
             paintCover(g, art.x, art.y, art.width)
             paintTrack(g, song, art.x, art.y + art.height + 70, art.width, centered = true)
             paintLyrics(g, layout.lyrics, now)
-            if (layout.stacked || art.y + art.height + 164 > height) paintNext(g, width - 288, height - 67, 267, now)
+            if (layout.stacked || art.y + art.height + 164 > height) paintBottomNext(g, now)
             else paintNext(g, art.x + (art.width - min(art.width, 310)) / 2,
                 art.y + art.height + 110, min(art.width, 310), now)
-        } else if (mini) {
-            paintLyrics(g, Rectangle(19, 0, width - 38, height), now)
-            paintNext(g, width - 230, height - 53, 213, now, compact = true)
+        } else if (mini || !settings.showCoverArt || settings.playerLayout == PlayerLayout.LyricsOnly && !settings.fullCover) {
+            val nextSpace = if (upcoming != null && height >= 175) 48 else 0
+            paintLyrics(g, Rectangle(12, 0, width - 24, height - nextSpace), now)
+            if (height >= 175) paintBottomNext(g, now, compact = true)
         } else if (settings.fullCover) {
-            val size = min((height * .72).toInt(), (width * .72).toInt()).coerceAtLeast(25)
+            val size = minOf((height * .72).toInt(), (width * .72).toInt(), height - 80).coerceAtLeast(25)
             val y = ((height - size - 69) * .46).toInt().coerceAtLeast(8)
             paintCover(g, (width - size) / 2, y, size)
-            paintTrack(g, song, 20, y + size + 39, width - 40, centered = true)
-            paintNext(g, width - 288, height - 63, 266, now)
-        } else if (width >= 800) {
+            val titleY = y + size + 32
+            paintTrack(g, song, 20, titleY, width - 40, centered = true)
+            if (height - titleY >= 90) paintBottomNext(g, now)
+        } else if (settings.playerLayout == PlayerLayout.Adaptive && width >= 800 && height >= 270) {
             val playerWidth = (width * .405).toInt()
             val playerX = if (settings.coverRight) width - playerWidth else 0
             val lyricsX = if (settings.coverRight) 17 else playerWidth + 11
@@ -232,21 +272,24 @@ class Stage(
             paintLyrics(g, Rectangle(lyricsX, 0, lyricsWidth, height), now)
             val nextY = coverY + size + 77
             if (nextY + 54 <= height) paintNext(g, coverX, nextY, min(size, 302), now)
-            else paintNext(g, width - 288, height - 60, 267, now)
+            else paintBottomNext(g, now)
         } else {
-            val size = min((width * .21).toInt(), (height * .24).toInt()).coerceIn(44, 108)
-            val x = 26
-            paintCover(g, x, 10, size)
-            val available = width - x - size - 37
-            val textX = x + size + 14
-            val baseline = 10 + size / 2 + 1
-            g.font = font(if (size > 67) 21 else 17, true)
-            paintTitle(g, song.title, textX, baseline, available, false)
-            g.font = font(if (size > 67) 15 else 13)
+            val size = (min(width * .21, height * .22)).toInt().coerceIn(36, 100)
+            val x = 14
+            val top = 6
+            paintCover(g, x, top, size)
+            val textX = x + size + 12
+            val baseline = top + size / 2
+            g.font = font(if (size > 67) 21 else 16, true)
+            paintTitle(g, song.title, textX, baseline, width - textX - x, false)
+            g.font = font(if (size > 67) 15 else 12)
             g.color = scene?.theme?.muted ?: MUTED
-            g.drawString(fit(g, song.artist, available), textX, baseline + 23)
-            paintLyrics(g, Rectangle(12, size + 18, width - 24, height - size - 18), now)
-            paintNext(g, width - 277, height - 63, 255, now)
+            g.drawString(fit(g, song.artist, width - textX - x), textX, baseline + 17)
+            val lyricsTop = top + size + 9
+            val hasRoomForNext = height - lyricsTop >= 200
+            val nextSpace = if (hasRoomForNext && upcoming != null) 48 else 0
+            paintLyrics(g, Rectangle(12, lyricsTop, width - 24, height - lyricsTop - nextSpace), now)
+            if (hasRoomForNext) paintBottomNext(g, now, compact = true)
         }
         paintNotification(g, now)
         g.dispose()
@@ -291,6 +334,11 @@ class Stage(
         returnToLine.isVisible = showReturn
     }
 
+    private fun paintBottomNext(g: Graphics2D, now: Long, compact: Boolean = false) {
+        val width = min(width - 28, if (compact) 213 else 267)
+        paintNext(g, this.width - width - 14, height - if (compact) 48 else 60, width, now, compact)
+    }
+
     private fun paintNext(g: Graphics2D, x: Int, y: Int, width: Int, now: Long, compact: Boolean = false) {
         val info = visibleNext ?: return
         if (width < 120 || y < 0) return
@@ -308,17 +356,17 @@ class Stage(
             card.color = theme.accent.alpha(.20)
             card.draw(pill)
             val cover = h - 14
-            if (info.art != null) {
+            if (settings.showCoverArt && info.art != null) {
                 (card.create() as Graphics2D).useGraphics {
                     it.clip(rounded(x + 7, top + 7, cover, cover, 10))
                     it.cropped(info.art, x + 7, top + 7, cover, cover)
                 }
-            } else {
+            } else if (settings.showCoverArt) {
                 card.color = theme.accent.alpha(.13)
                 card.fill(rounded(x + 7, top + 7, cover, cover, 10))
                 glyph(card, "next", x + 7 + cover / 2.0, top + h / 2.0, 16.0, theme.accent)
             }
-            val textX = x + cover + 17
+            val textX = x + if (settings.showCoverArt) cover + 17 else 12
             val available = x + width - textX - 11
             card.font = font(11, true)
             card.color = theme.accent
@@ -358,7 +406,7 @@ class Stage(
             g.drawString(value, if (centered) x + (available - metrics.stringWidth(value)) / 2 else x, baseline)
             return
         }
-        val scale = g.transform.scaleX.coerceIn(1.0, 2.5)
+        val scale = g.transform.scaleX
         val pixels = ceil(available * scale).toInt()
         val height = metrics.height + 4
         val pixelHeight = ceil(height * scale).toInt()
@@ -398,16 +446,32 @@ class Stage(
             g.fill(rounded(x - i / 2, y + 4 - i / 2, size + i, size + i, radius + i))
         }
         val shape = rounded(x, y, size, size, radius)
-        val cover = g.create() as Graphics2D
-        cover.clip(shape)
         val image = artwork
-        if (image != null) cover.cropped(image, x, y, size, size)
-        else {
-            cover.paint = GradientPaint(x.toFloat(), y.toFloat(), Color(28, 28, 28), (x + size).toFloat(), (y + size).toFloat(), Color.BLACK)
-            cover.fillRect(x, y, size, size)
-            glyph(cover, "note", x + size / 2.0, y + size / 2.0, size * .27, Color.WHITE.alpha(.75))
+        if (image != null) {
+            val pixels = ceil(size * g.transform.scaleX).toInt().coerceAtLeast(1)
+            val layer = coverLayer?.takeIf { coverSource === image && it.width == pixels }
+                ?: BufferedImage(pixels, pixels, BufferedImage.TYPE_INT_ARGB_PRE).also { cached ->
+                    cached.createGraphics().useGraphics {
+                        it.quality()
+                        it.scale(pixels / size.toDouble(), pixels / size.toDouble())
+                        it.color = Color.WHITE
+                        it.fill(rounded(0, 0, size, size, radius))
+                        it.composite = AlphaComposite.SrcIn
+                        it.setRenderingHint(RenderingHints.KEY_INTERPOLATION, RenderingHints.VALUE_INTERPOLATION_BICUBIC)
+                        it.cropped(image, 0, 0, size, size)
+                    }
+                    coverSource = image
+                    coverLayer = cached
+                }
+            g.drawImage(layer, x, y, size, size, null)
+        } else {
+            (g.create() as Graphics2D).useGraphics { cover ->
+                cover.clip(shape)
+                cover.paint = GradientPaint(x.toFloat(), y.toFloat(), Color(28, 28, 28), (x + size).toFloat(), (y + size).toFloat(), Color.BLACK)
+                cover.fillRect(x, y, size, size)
+                glyph(cover, "note", x + size / 2.0, y + size / 2.0, size * .27, Color.WHITE.alpha(.75))
+            }
         }
-        cover.dispose()
         g.color = Color.WHITE.alpha(.17)
         g.draw(shape)
     }
@@ -421,7 +485,19 @@ class Stage(
         val end = if (settings.coverRight) 0f else w
         val sceneColor = scene?.theme?.base ?: Color.BLACK
         val layer = g.create(x, 0, width, height) as Graphics2D
-        layer.cropped(image, 0, 0, width, height)
+        val pixels = ceil(width * layer.transform.scaleX).toInt()
+        val lines = ceil(height * layer.transform.scaleY).toInt()
+        val cover = coverStageLayer?.takeIf {
+            coverStageSource === image && it.width == pixels && it.height == lines
+        } ?: BufferedImage(pixels, lines, BufferedImage.TYPE_INT_ARGB_PRE).also { cached ->
+            cached.createGraphics().useGraphics {
+                it.setRenderingHint(RenderingHints.KEY_INTERPOLATION, RenderingHints.VALUE_INTERPOLATION_BICUBIC)
+                it.cropped(image, 0, 0, pixels, lines)
+            }
+            coverStageSource = image
+            coverStageLayer = cached
+        }
+        layer.drawImage(cover, 0, 0, width, height, null)
         layer.paint = GradientPaint(start, 0f, sceneColor.alpha(.08), end, 0f, sceneColor)
         layer.fillRect(0, 0, width, height)
         layer.paint = GradientPaint(0f, h * .42f, Color.BLACK.alpha(0.0), 0f, h, sceneColor.alpha(.97))

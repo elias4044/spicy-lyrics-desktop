@@ -3,22 +3,32 @@ package spicy.desktop
 import java.awt.AlphaComposite
 import java.awt.Graphics2D
 import java.awt.Paint
+import java.awt.Rectangle
 import java.awt.Shape
 import java.awt.geom.AffineTransform
 import java.awt.image.BufferedImage
 import java.awt.image.ConvolveOp
 import java.awt.image.Kernel
 import kotlin.math.ceil
+import kotlin.math.floor
 
 internal class HaloLight(private val canvas: Graphics2D, private val projection: AffineTransform) {
-    var painted = false
+    var ink: Rectangle? = null
         private set
 
     fun paint(text: Graphics2D, shape: Shape, paint: Paint) {
-        canvas.transform = AffineTransform(projection).apply { concatenate(text.transform) }
+        val transform = AffineTransform(projection).apply { concatenate(text.transform) }
+        canvas.transform = transform
         canvas.paint = paint
         canvas.fill(shape)
-        painted = true
+        val bounds = shape.bounds2D
+        val x = floor(bounds.minX * transform.scaleX + transform.translateX).toInt()
+        val y = floor(bounds.minY * transform.scaleY + transform.translateY).toInt()
+        val right = ceil(bounds.maxX * transform.scaleX + transform.translateX).toInt()
+        val bottom = ceil(bounds.maxY * transform.scaleY + transform.translateY).toInt()
+        ink?.add(x, y)
+        ink?.add(right, bottom)
+        if (ink == null) ink = Rectangle(x, y, right - x, bottom - y)
     }
 }
 
@@ -43,11 +53,23 @@ internal class LyricHalo {
         }
     }
 
-    fun composite(canvas: Graphics2D, width: Int, height: Int) {
-        across.filter(buffers[0], buffers[1])
-        down.filter(buffers[1], buffers[2])
-        canvas.composite = AlphaComposite.DstOver
-        canvas.drawImage(buffers[2], 0, 0, width, height, null)
-        canvas.composite = AlphaComposite.SrcOver
+    fun composite(canvas: Graphics2D, width: Int, height: Int, ink: Rectangle) {
+        val image = buffers[2]
+        ink.grow(5, 5) // Three convolution taps on each side, plus antialiasing and interpolation.
+        val region = ink.intersection(Rectangle(0, 0, image.width, image.height))
+        if (region.width < weights.size || region.height < weights.size) return
+        val source = buffers[0].getSubimage(region.x, region.y, region.width, region.height)
+        val horizontal = buffers[1].getSubimage(region.x, region.y, region.width, region.height)
+        val blurred = image.getSubimage(region.x, region.y, region.width, region.height)
+        across.filter(source, horizontal)
+        down.filter(horizontal, blurred)
+        (canvas.create() as Graphics2D).useGraphics { glow ->
+            val sx = width.toDouble() / image.width
+            val sy = height.toDouble() / image.height
+            glow.scale(sx, sy)
+            glow.clip(region)
+            glow.composite = AlphaComposite.DstOver
+            glow.drawImage(blurred, region.x, region.y, null)
+        }
     }
 }

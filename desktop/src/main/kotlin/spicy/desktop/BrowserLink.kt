@@ -15,12 +15,14 @@ import java.util.concurrent.atomic.AtomicReference
 import javax.imageio.ImageIO
 import javax.imageio.stream.MemoryCacheImageInputStream
 
-class BrowserLink(private val data: File, private val accept: (MediaState) -> Unit) : AutoCloseable {
+class BrowserLink(private val data: File, private val accept: (MediaState) -> Unit,
+                  private val artworkCache: ArtworkCache = ArtworkCache(File(data, "artwork-cache"))) : AutoCloseable {
     companion object { const val PORT = 45687 }
     private data class Report(
         val tab: String?, val title: String?, val artist: String?, val album: String?,
         val duration: Double, val position: Double, val rate: Double,
         val playing: Boolean, val seek: Boolean, val artwork: String?,
+        val spotifyId: String?, val toggle: Boolean?, val next: Boolean, val previous: Boolean,
     )
     private data class Command(val action: String, val position: Long, val tab: String)
     private data class Cover(val trackKey: String, val encoded: String, val image: BufferedImage)
@@ -92,18 +94,27 @@ class BrowserLink(private val data: File, private val accept: (MediaState) -> Un
                 lastReport = now
                 isPlaying = report.playing
                 val song = Track(report.title.trim().take(400), report.artist.orEmpty().trim().take(400),
-                    report.album.orEmpty().trim().take(400), report.duration.coerceIn(0.0, 86_400_000.0).toLong())
-                val coverKey = "$tab|${song.key}|${song.album}"
+                    report.album.orEmpty().trim().take(400), report.duration.coerceIn(0.0, 86_400_000.0).toLong(),
+                    spotifyId = report.spotifyId?.let(::spotifyTrackId))
+                val coverKey = artworkKey(song)
                 val previous = cover?.takeIf { it.trackKey == coverKey }
                 val encoded = report.artwork
                 cover = if (encoded != null && previous?.encoded != encoded) {
-                    readCover(encoded)?.let { Cover(coverKey, encoded, it) } ?: previous
-                } else previous
+                    readCover(encoded)?.let { Cover(coverKey, encoded, artworkCache.put(coverKey, it)) }
+                        ?: previous ?: artworkCache.get(coverKey)?.let { Cover(coverKey, "", it) }
+                } else previous ?: artworkCache.get(coverKey)?.let { Cover(coverKey, "", it) }
                 val state = MediaState(song, "browser", report.playing, report.position.coerceAtLeast(0.0).toLong(),
-                    now, report.rate.takeIf { it in .05..8.0 }?.toFloat() ?: 1f, true, report.seek, true, art = cover?.image)
+                    now, report.rate.takeIf { it in .05..8.0 }?.toFloat() ?: 1f, true, report.seek,
+                    report.toggle ?: true, report.next, report.previous, art = cover?.image)
                 onUi { accept(state) }
                 val command = pending.getAndSet(null)?.takeIf { it.tab == tab }
-                if (command == null) "{}" else gson.toJson(command)
+                val output = mutableMapOf<String, Any>("artworkCached" to (cover != null))
+                if (command != null) {
+                    output["action"] = command.action
+                    output["position"] = command.position
+                    output["tab"] = command.tab
+                }
+                gson.toJson(output)
             }
             val bytes = output.toByteArray()
             exchange.responseHeaders.set("Content-Type", "application/json")

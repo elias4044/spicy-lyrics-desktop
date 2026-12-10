@@ -36,7 +36,6 @@ fun main(args: Array<String>) {
         smokeCheck(File(args[1]))
         return
     }
-    System.setProperty("sun.java2d.d3d", "true")
     installLook()
     if (args.firstOrNull() == "--render-check") {
         SwingUtilities.invokeAndWait {
@@ -88,14 +87,23 @@ private fun installLook() {
 }
 
 class DesktopApp(data: File, helper: File, private val launchFiles: List<File>) {
-    val frame = JFrame(APP_TITLE).apply { isUndecorated = true }
+    val frame = JFrame(APP_TITLE)
+    private val nativeTitleBar = NativeTitleBar.attach(frame)
+    init { frame.isUndecorated = nativeTitleBar == null }
     val settings = SettingsStore(File(data, "settings.json"))
+    private val placementFile = File(data, "window.json")
+    private var regularBounds = Rectangle()
     val engine = LyricsEngine(data, settings)
     private val translationEngine = TranslationEngine(SongLanguageDetector { null }, DiskTranslationCache(File(data, "translations")))
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
     private val stage = Stage(::lyricPosition, ::jumpToLyric, ::toggleCover)
-    private val playback = Playback(helper, ::onMedia)
-    private val browser = BrowserLink(data, ::onMedia)
+    private val artworkCache = ArtworkCache(File(data, "artwork-cache"))
+    private val playback = Playback(helper, ::onMedia, artworkCache)
+    private val browser = BrowserLink(data, ::onMedia, artworkCache)
+    private var spotifyJob: Job? = null
+    private var spotifyLookup: Triple<Track, String?, Boolean>? = null
+    private var matchedSpotifyId: String? = null
+    private var fallbackArt: BufferedImage? = null
     private var mode = ""
     private var media = MediaState()
     private var manualTrack: Track? = null
@@ -115,16 +123,15 @@ class DesktopApp(data: File, helper: File, private val launchFiles: List<File>) 
         private set
     val track: Track? get() = if (mode in setOf("manual", "demo")) manualTrack else media.track
     private var mini = false
-    private var maximizedBounds: Rectangle? = null
-    private var fullScreenDevice: GraphicsDevice? = null
-    private var previousBounds: Rectangle? = null
+    private var inFullscreen = false
+    private var fullscreenWindow: JWindow? = null
     private var restoreMaximized = false
     private var sliderUpdate = false
     private var dragging = false
     private val scene = ArtworkScene()
     internal val coverTheme get() = scene.theme
-    private val chrome = WindowChrome(frame, { coverTheme }, canMaximize = { !mini })
     private val sheets = DialogSheets { coverTheme }
+    private val chrome = WindowChrome(frame, { coverTheme }, canMaximize = { !mini }, native = nativeTitleBar != null)
     private val dialogOwner get() = KeyboardFocusManager.getCurrentKeyboardFocusManager().activeWindow ?: frame
     private val root = ArtworkRoot(scene, { stage.settings }, { stage.playing })
     private val heading = textLabel(APP_TITLE, 16, true)
@@ -132,20 +139,24 @@ class DesktopApp(data: File, helper: File, private val launchFiles: List<File>) 
     private val status = textLabel("Windows media", 12, false, MUTED)
     private val homeTitle = textLabel("Play a song", 33, true)
     private val homeDetail = textLabel("", 14, false, MUTED)
+    private lateinit var homeArtwork: JPanel
     private val connection = action("Connect", "sources", "Playback sources") { showConnections() }
     private val options = action("Settings", "settings") { openSettings() }
     private val compact = action("", "mini", "Mini player (Ctrl+M)") { toggleMini() }
     private val expand = action("", "fullscreen", "Fullscreen (F11)") { fullscreen() }
     private val sourceTag = textLabel("", 12, false, MUTED)
+    private val lyricCredits = LyricCredits { toast("Couldn't open the credit link.") }
     private val timeline = PlaybackSlider({ coverTheme })
     private val elapsed = textLabel("0:00", 12, true, MUTED)
     private val total = textLabel("–:––", 12, false, MUTED).apply { horizontalAlignment = SwingConstants.RIGHT }
     private val backward = PlayerButton("", "rewind", { coverTheme }, size = 42, name = "Previous track", iconSize = 25.0) { control("previous") }
     private val forward = PlayerButton("", "advance", { coverTheme }, size = 42, name = "Next track", iconSize = 25.0) { control("next") }
     private val play = PlayerButton("", "play", { coverTheme }, size = 50, name = "Play (Space)", iconSize = 38.0) { control("toggle") }
-    private val sync = action("Sync", "sync", "Change lyrics timing") { editTiming() }
+    private val sync = action("Re-sync", "sync", "Re-sync lyrics (Ctrl+R)") { resyncLyrics() }
     private val import = action("Lyrics", "lyrics", "Import, choose source, or manage lyrics") { showLyricsMenu() }
     private val sliderTimer = Timer(55) { transport() }
+    private var browserSync: ((Boolean) -> Unit)? = null
+    private val browserSyncTimeout = Timer(1800) { finishBrowserSync(false) }.apply { isRepeats = false }
     private val mediaButtonRow = strip(FlowLayout.CENTER, 6).apply { add(backward); add(play); add(forward) }
     private val rightTools = strip(FlowLayout.RIGHT, 5).apply { add(sync); add(import) }
     private val footerSource = JPanel(BorderLayout()).apply {
@@ -159,6 +170,7 @@ class DesktopApp(data: File, helper: File, private val launchFiles: List<File>) 
     private val footerFrame = JPanel(BorderLayout()).apply { isOpaque = false }
     private lateinit var headerBar: JPanel
     private lateinit var headerActions: JPanel
+    private lateinit var headerMark: JComponent
     private lateinit var footerDock: JPanel
     private lateinit var footerActions: JPanel
     private lateinit var progressRow: JPanel
@@ -175,7 +187,12 @@ class DesktopApp(data: File, helper: File, private val launchFiles: List<File>) 
 
     fun show() {
         setup()
+        val saved = if (settings.value.rememberWindow) WindowPlacement.load(placementFile) else null
+        frame.bounds = restoreWindowBounds(saved?.bounds, workArea(frame.graphicsConfiguration))
+        regularBounds = frame.bounds
         frame.isVisible = true
+        if (saved?.maximized == true) chrome.toggleMaximized()
+        responsiveChrome()
         sliderTimer.start()
         if (!settings.value.welcomeSeen) showWelcome()
         if (frame.isDisplayable && launchFiles.isNotEmpty()) openFiles(launchFiles)
@@ -201,10 +218,10 @@ class DesktopApp(data: File, helper: File, private val launchFiles: List<File>) 
 
     private fun setup() {
         frame.defaultCloseOperation = WindowConstants.DISPOSE_ON_CLOSE
-        frame.minimumSize = Dimension(430, 350)
-        frame.size = Dimension(1180, 790)
-        frame.setLocationRelativeTo(null)
-        frame.isAlwaysOnTop = settings.value.alwaysOnTop
+        frame.addWindowStateListener { event ->
+            if (event.oldState and Frame.ICONIFIED != 0 && event.newState and Frame.ICONIFIED == 0) stage.wake()
+        }
+        frame.minimumSize = Dimension(300, 250)
         frame.iconImage = appIcon(64)
         stage.scene = scene
         stage.repaintScene = { root.repaint() }
@@ -221,7 +238,7 @@ class DesktopApp(data: File, helper: File, private val launchFiles: List<File>) 
             isOpaque = false
             border = EmptyBorder(11, 22, 10, 12)
         }
-        val mark = playerMark(36) { coverTheme }
+        headerMark = playerMark(36) { coverTheme }
         val brandLines = JPanel(BorderLayout(0, 1)).apply {
             isOpaque = false
             border = EmptyBorder(0, 0, 0, 3)
@@ -230,40 +247,64 @@ class DesktopApp(data: File, helper: File, private val launchFiles: List<File>) 
         }
         val brand = JPanel(BorderLayout(10, 0)).apply {
             isOpaque = false
-            add(mark, BorderLayout.WEST)
+            add(headerMark, BorderLayout.WEST)
             add(brandLines, BorderLayout.CENTER)
         }
         headerBar = header
         headerActions = strip(FlowLayout.RIGHT, 4)
         installHeaderActions()
-        chrome.dragFrom(header, brand, brandLines, heading, author, mark, headerActions)
+        chrome.dragFrom(header, brand, brandLines, heading, author, headerMark, headerActions)
         header.add(brand, BorderLayout.CENTER)
         header.add(headerActions, BorderLayout.EAST)
         stage.setHome(home())
         root.add(header, BorderLayout.NORTH)
-        root.add(stage, BorderLayout.CENTER)
+        root.add(JPanel(BorderLayout()).apply {
+            isOpaque = false
+            add(stage, BorderLayout.CENTER)
+            add(lyricCredits, BorderLayout.SOUTH)
+        }, BorderLayout.CENTER)
         root.add(footer(), BorderLayout.SOUTH)
         installFocusControls()
         frame.contentPane = root
         root.addComponentListener(object : ComponentAdapter() {
             override fun componentResized(event: ComponentEvent) = responsiveChrome()
         })
+        frame.addComponentListener(object : ComponentAdapter() {
+            override fun componentMoved(event: ComponentEvent) = trackWindowBounds()
+            override fun componentResized(event: ComponentEvent) = trackWindowBounds()
+        })
         frame.addWindowListener(object : WindowAdapter() {
+            override fun windowClosing(e: WindowEvent) {
+                saveWindowPlacement()
+                if (inFullscreen) fullscreen()
+            }
             override fun windowClosed(e: WindowEvent) = close()
         })
         installKeys()
         setDropTarget()
         applyAppearance()
-        chrome.refresh()
         transport()
         responsiveChrome()
     }
 
     private fun close() {
         sliderTimer.stop()
+        browserSyncTimeout.stop()
         scope.cancel()
         playback.close()
         browser.close()
+        engine.close()
+    }
+
+    private fun trackWindowBounds() {
+        if (!mini && !chrome.maximized && frame.extendedState == Frame.NORMAL && frame.isShowing) regularBounds = frame.bounds
+    }
+
+    private fun saveWindowPlacement() {
+        if (!settings.value.rememberWindow) return
+        trackWindowBounds()
+        val maximized = if (mini) restoreMaximized else chrome.maximized
+        runCatching { WindowPlacement(regularBounds, maximized).save(placementFile) }
     }
 
     internal fun renderPreview(file: File, clock: Long, size: Dimension, kind: String) {
@@ -271,7 +312,7 @@ class DesktopApp(data: File, helper: File, private val launchFiles: List<File>) 
         try {
             setup()
             if (kind != "idle") startManual(demoTrack, true)
-            if (kind in setOf("presentation", "next")) maximizedBounds = Rectangle()
+            inFullscreen = kind in setOf("presentation", "next")
             if (kind == "mono") stage.artwork = null
             if (kind == "mini") {
                 mini = true
@@ -332,8 +373,14 @@ class DesktopApp(data: File, helper: File, private val launchFiles: List<File>) 
             add(PlayerButton("Try the demo", "play", { coverTheme }, size = 41) { startManual(demoTrack, true) })
             alignmentX = Component.CENTER_ALIGNMENT
         }
-        add(mark)
-        add(Box.createVerticalStrut(19))
+        homeArtwork = JPanel(BorderLayout()).apply {
+            isOpaque = false
+            alignmentX = Component.CENTER_ALIGNMENT
+            maximumSize = Dimension(80, 99)
+            border = EmptyBorder(0, 0, 19, 0)
+            add(mark)
+        }
+        add(homeArtwork)
         add(homeTitle)
         add(Box.createVerticalStrut(8))
         add(homeDetail)
@@ -376,8 +423,10 @@ class DesktopApp(data: File, helper: File, private val launchFiles: List<File>) 
     private fun installHeaderActions() {
         headerActions.removeAll()
         for (button in listOf(connection, compact, expand, options)) headerActions.add(button)
-        headerActions.add(Box.createHorizontalStrut(4))
-        headerActions.add(chrome.buttons)
+        if (nativeTitleBar == null) {
+            headerActions.add(Box.createHorizontalStrut(4))
+            headerActions.add(chrome.buttons)
+        }
     }
 
     private fun installFocusControls() {
@@ -419,8 +468,8 @@ class DesktopApp(data: File, helper: File, private val launchFiles: List<File>) 
 
     private fun refreshPresentation() {
         if (!::focusPanel.isInitialized) return
-        val next = maximizedBounds != null && !mini && track != null &&
-            stage.settings.fullscreenStage && !stage.settings.fullCover
+        val next = inFullscreen && !mini && track != null &&
+            stage.settings.fullscreenStage && !stage.settings.fullCover && stage.settings.showCoverArt
         if (stage.presentation == next) return
         stage.presentation = next
         focusPanel.isVisible = next
@@ -442,26 +491,47 @@ class DesktopApp(data: File, helper: File, private val launchFiles: List<File>) 
     }
 
     private fun responsiveChrome() {
+        lyricCredits.parent?.revalidate()
         val wide = root.width >= 690 && !mini && !stage.presentation
         options.text = if (wide) "Settings" else ""
         connection.text = if (root.width >= 520 && !stage.presentation) "Connect" else ""
-        sync.text = if (wide) "Sync" else ""
+        sync.text = if (wide) "Re-sync" else ""
         import.text = if (wide) "Lyrics" else ""
-        expand.isVisible = wide || stage.presentation
-        val fullscreenSymbol = if (maximizedBounds != null) "close" else "fullscreen"
+        expand.isVisible = inFullscreen || !mini
+        val fullscreenSymbol = if (inFullscreen) "close" else "fullscreen"
         if (expand.symbol != fullscreenSymbol) {
             expand.symbol = fullscreenSymbol
-            expand.toolTipText = if (maximizedBounds != null) "Exit fullscreen (Esc)" else "Fullscreen (F11)"
+            expand.toolTipText = if (inFullscreen) "Exit fullscreen (Esc)" else "Fullscreen (F11)"
             expand.accessibleContext.accessibleName = expand.toolTipText
         }
         status.isVisible = wide
         sourceTag.isVisible = wide
+        footerSource.isVisible = wide || root.width >= 420
         val toolsWidth = sync.preferredSize.width + import.preferredSize.width + 15
         val side = if (wide) maxOf(toolsWidth, if (root.width >= 870) 218 else 174) else toolsWidth
         val size = Dimension(side, 50)
         if (footerSource.preferredSize != size) footerSource.preferredSize = size
         if (rightTools.preferredSize != size) rightTools.preferredSize = size
-        footerFrame.border = if (mini) EmptyBorder(1, 12, 10, 12) else EmptyBorder(1, 25, 17, 25)
+        val compactChrome = mini || root.width < 520 || root.height < 410
+        val footerInsets = if (compactChrome) Insets(1, 12, 8, 12) else Insets(1, 25, 17, 25)
+        if (footerFrame.insets != footerInsets) footerFrame.border = EmptyBorder(footerInsets)
+        val captionInset = if (inFullscreen) 0 else nativeTitleBar?.rightInset ?: 0
+        val actionsLayout = headerActions.layout as FlowLayout
+        val actionGap = if (captionInset > 0 && root.width < 325) 1 else 4
+        if (actionsLayout.hgap != actionGap) {
+            actionsLayout.hgap = actionGap
+            headerActions.revalidate()
+        }
+        val headerInsets = if (compactChrome) Insets(6, 10, 5, 8 + captionInset)
+            else Insets(11, 22, 10, 12 + captionInset)
+        if (headerBar.insets != headerInsets) headerBar.border = EmptyBorder(headerInsets)
+        val brandWidth = root.width - headerInsets.left - headerInsets.right - headerActions.preferredSize.width - 10
+        headerMark.isVisible = brandWidth >= 36
+        heading.isVisible = brandWidth >= 49 + heading.preferredSize.width
+        author.isVisible = heading.isVisible && !compactChrome
+        if (!inFullscreen) nativeTitleBar?.resize(headerBar.preferredSize.height)
+        homeArtwork.isVisible = root.height >= 310 && stage.settings.showCoverArt
+        homeDetail.isVisible = root.width >= 460
     }
 
     private fun installKeys() {
@@ -473,10 +543,11 @@ class DesktopApp(data: File, helper: File, private val launchFiles: List<File>) 
         bind("LEFT", "rewind") { seekTo((position() - 5000).coerceAtLeast(0)) }
         bind("RIGHT", "advance") { seekTo(position() + 5000) }
         bind("F11", "fullscreen") { fullscreen() }
-        bind("ESCAPE", "leave-fullscreen") { if (maximizedBounds != null) fullscreen() }
+        bind("ESCAPE", "leave-fullscreen") { if (inFullscreen) fullscreen() }
         bind("control O", "open") { chooseFiles() }
         bind("control M", "mini") { toggleMini() }
         bind("control L", "cover-view") { toggleCover() }
+        bind("control R", "resync-lyrics") { resyncLyrics() }
         bind("control comma", "settings") { openSettings() }
     }
 
@@ -501,27 +572,87 @@ class DesktopApp(data: File, helper: File, private val launchFiles: List<File>) 
         val active = next.track
         status.text = when {
             mode == "local" -> "Local audio"
-            mode == "browser" -> "Browser companion"
+            mode == "browser" -> if (active?.spotifyId != null) "Spotify Web Player" else "Browser companion"
+            mode == "spotify" -> "Spotify"
             next.session.isBlank() -> "Windows media"
             else -> MediaSession(next.session, next.playing).name
         }
-        val newArt = stage.artwork !== next.art
-        stage.artwork = next.art
+        refreshTrackArtwork(active, next.art)
+        val artwork = next.art ?: fallbackArt
+        val newArt = stage.artwork !== artwork
+        stage.artwork = artwork
         stage.playing = next.playing
         stage.track = active
         if (active == null) {
-            stage.status = if (next.error != null) "Windows media unavailable" else "Play something to get started"
-            stage.detail = next.error ?: "Start music in another app or choose a playback source."
+            stage.status = when {
+                next.error != null -> "Windows media unavailable"
+                mode == "spotify" -> "Waiting for Spotify"
+                else -> "Play something to get started"
+            }
+            stage.detail = next.error ?: if (mode == "spotify") "Play a track in the Spotify desktop app."
+                else "Start music in another app or choose a playback source."
         }
         handleTrack(active)
+        if (mode == "browser" && active != null) finishBrowserSync(next.clock)
         if (active == null || newArt) stage.wake()
+    }
+
+    private fun refreshTrackArtwork(current: Track?, art: BufferedImage?) {
+        val config = settings.value
+        val exact = current?.let { config.spotifyIds[it.key] ?: it.spotifyId }?.let(::spotifyTrackId)
+        val spotifySession = mode == "spotify" || MediaSession(media.session, media.playing).name == "Spotify"
+        val key = current?.takeIf { exact != null || spotifySession || art == null && it.artist.isNotBlank() }
+            ?.let { Triple(it, exact, art == null) }
+        if (key == spotifyLookup) return
+        spotifyJob?.cancel()
+        val sameTrack = key != null && spotifyLookup?.first == current && spotifyLookup?.second == exact
+        if (!sameTrack) {
+            matchedSpotifyId = null
+            fallbackArt = null
+        }
+        spotifyLookup = key
+        if (key == null || preview) return
+        val (song, directId, needsArt) = key
+        spotifyJob = scope.launch(Dispatchers.IO) {
+            val candidate = if (directId == null) tryArtworkProvider { engine.matchSpotify(song, config) } else null
+            val id = directId ?: candidate?.id?.let(::spotifyTrackId)
+            onUi { if (spotifyLookup === key) matchedSpotifyId = id }
+            if (!needsArt) return@launch
+            val spotifyCover = id?.let {
+                val coverKey = "spotify:$it"
+                artworkCache.get(coverKey) ?: tryArtworkProvider { engine.spotifyArtwork.find(it, candidate?.coverUrl) }
+                    ?.let { image -> artworkCache.put(coverKey, image) }
+            }
+            val archiveKey = "cover-art-archive:${artworkKey(song)}:${song.lookup().durationSeconds}"
+            val cover = spotifyCover ?: artworkCache.get(archiveKey)
+                ?: tryArtworkProvider { engine.coverArtArchive.find(song) }?.let { artworkCache.put(archiveKey, it) }
+                ?: return@launch
+            onUi {
+                if (spotifyLookup === key && media.art == null) {
+                    fallbackArt = cover
+                    stage.artwork = cover
+                    stage.wake()
+                }
+            }
+        }
+    }
+
+    private suspend fun <T> tryArtworkProvider(fetch: suspend () -> T?): T? = try {
+        fetch()
+    } catch (cancelled: CancellationException) {
+        throw cancelled
+    } catch (_: Exception) {
+        null
     }
 
     private fun handleTrack(current: Track?) {
         val before = lastTrack
-        val changed = before?.key != current?.key || before?.file != current?.file
+        val changed = before?.key != current?.key || before?.file != current?.file ||
+            before?.spotifyId != null && current?.spotifyId != null && before.spotifyId != current.spotifyId ||
+            before?.album?.isNotBlank() == true && current?.album?.isNotBlank() == true && before.album != current.album
         val improved = before != null && current != null && (before.duration <= 0 && current.duration > 0 ||
-            before.album.isBlank() && current.album.isNotBlank())
+            before.album.isBlank() && current.album.isNotBlank() ||
+            before.spotifyId == null && current.spotifyId != null)
         lastTrack = current
         if (changed) {
             sourcePicker?.let { SwingUtilities.getWindowAncestor(it)?.dispose() }
@@ -532,9 +663,12 @@ class DesktopApp(data: File, helper: File, private val launchFiles: List<File>) 
             displayedSelection = null
             ready = null
             stage.lyrics = null
+            lyricCredits.showCreditsFor(null)
+            sourceTag.text = ""
+            sourceTag.toolTipText = null
             stage.resetScroll()
             lookup()
-        } else if (improved && ready == null) lookup()
+        } else if (improved && (ready == null || before?.spotifyId != current?.spotifyId)) lookup()
     }
 
     fun lookup(refresh: Boolean = false, prefetched: RemoteLyricsResolution.Found? = null) {
@@ -578,6 +712,9 @@ class DesktopApp(data: File, helper: File, private val launchFiles: List<File>) 
                 }
                 apply(result)
                 val final = (result as? RemoteLyricsResolution.Found)?.selection
+                if (final != null) onUi {
+                    if (generation == epoch) resyncLyrics(automatic = true)
+                }
                 if (final == null) onUi {
                     if (generation != epoch) return@onUi
                     stage.loading = false
@@ -588,9 +725,11 @@ class DesktopApp(data: File, helper: File, private val launchFiles: List<File>) 
                     }
                     stage.lyrics = null
                     ready = null
+                    lyricCredits.showCreditsFor(null)
                     displayedSelection = null
                     appliedProvider = null
                     sourceTag.text = ""
+                    sourceTag.toolTipText = null
                     stage.status = if (result is RemoteLyricsResolution.Unavailable) "Lyrics sources unavailable" else "No lyrics found"
                     stage.detail = if (result is RemoteLyricsResolution.Unavailable) "See the last lookup under Settings." else "Try another source or import a lyric file."
                     stage.wake()
@@ -658,29 +797,42 @@ class DesktopApp(data: File, helper: File, private val launchFiles: List<File>) 
         ready = value
         stage.loading = false
         stage.lyrics = value
+        lyricCredits.showCreditsFor(value)
         val type = when (value.lyricsType) {
             LyricsType.Syllable -> "Word synced"
             LyricsType.Line -> "Line synced"
             else -> "Plain lyrics"
         }
-        sourceTag.text = if (!settings.value.credits) "" else "${value.source ?: value.provider}   ·   $type"
-        sourceTag.toolTipText = listOfNotNull(value.source, value.provider, value.maker?.username, value.uploader?.username,
+        sourceTag.text = when {
+            !settings.value.credits -> ""
+            lyricCredits.isVisible -> type
+            else -> "${value.source ?: value.provider}   ·   $type"
+        }
+        sourceTag.toolTipText = listOfNotNull(value.source, value.provider,
             value.songwriters.takeIf { it.isNotEmpty() }?.joinToString(", ")).distinct().joinToString(" · ")
         stage.wake()
     }
 
     private fun use(mode: String) {
         if (this.mode == "browser" && mode != "browser") browser.stop()
+        browserSyncTimeout.stop()
+        browserSync = null
         this.mode = mode
         media = MediaState()
+        refreshTrackArtwork(null, null)
         stage.artwork = if (mode == "demo") demoArtwork() else null
         if (!preview) playback.use(mode)
         if (mode != "manual" && mode != "demo") {
             stage.track = null
             stage.playing = false
-            stage.status = "Play something to get started"
-            stage.detail = "Start music in another app or open an audio file."
-            status.text = if (mode == "browser") "Browser companion" else "Windows media"
+            stage.status = if (mode == "spotify") "Waiting for Spotify" else "Play something to get started"
+            stage.detail = if (mode == "spotify") "Play a track in the Spotify desktop app."
+                else "Start music in another app or open an audio file."
+            status.text = when (mode) {
+                "browser" -> "Browser companion"
+                "spotify" -> "Spotify"
+                else -> "Windows media"
+            }
             handleTrack(null)
             stage.wake()
         }
@@ -689,6 +841,7 @@ class DesktopApp(data: File, helper: File, private val launchFiles: List<File>) 
     private fun startManual(track: Track, demo: Boolean = false) {
         use(if (demo) "demo" else "manual")
         manualTrack = track
+        if (!demo) refreshTrackArtwork(track, null)
         manualPosition = 0
         manualAt = nowMs()
         manualPlaying = demo
@@ -705,6 +858,7 @@ class DesktopApp(data: File, helper: File, private val launchFiles: List<File>) 
         val menu = PlayerMenu(coverTheme)
         fun entry(label: String, action: () -> Unit) = menu.choice(label, action = action)
         entry("Automatically follow Windows media") { use("") }
+        entry("Follow Spotify desktop") { use("spotify") }
         entry("Choose a Windows media session…") {
             playback.sessions { sessions, error ->
                 if (sessions.isEmpty()) {
@@ -809,6 +963,37 @@ class DesktopApp(data: File, helper: File, private val launchFiles: List<File>) 
 
     private fun offset() = settings.value.let { it.globalOffset + (track?.key?.let(it.offsets::get) ?: 0) }
     private fun lyricPosition() = (position() + offset()).coerceAtLeast(0)
+
+    private fun resyncLyrics(automatic: Boolean = false) {
+        val current = track ?: return
+        val source = mode
+        val epoch = generation
+        val done: (Boolean) -> Unit = { synced ->
+            if (generation == epoch && mode == source && track?.key == current.key) {
+                if (synced) {
+                    stage.resetScroll()
+                    if (!automatic) toast("Lyrics re-synced to playback.")
+                } else if (!automatic) toast("The player hasn't reported a playback position yet.")
+            }
+        }
+        when (source) {
+            "demo", "manual" -> if (!automatic) done(true)
+            "browser" -> {
+                if (browserSync != null && automatic) return
+                browserSync = done
+                browserSyncTimeout.restart()
+            }
+            else -> playback.resync(media, done)
+        }
+    }
+
+    private fun finishBrowserSync(synced: Boolean) {
+        val done = browserSync ?: return
+        browserSync = null
+        browserSyncTimeout.stop()
+        done(synced)
+    }
+
     private fun jumpToLyric(target: Long) = seekTo((target - offset()).coerceAtLeast(0))
     private fun seekTo(value: Long) {
         if (track == null) return
@@ -850,6 +1035,7 @@ class DesktopApp(data: File, helper: File, private val launchFiles: List<File>) 
     private fun transport() {
         if (mode == "browser" && media.track != null && nowMs() - browser.lastReport > 3500) {
             media = MediaState()
+            refreshTrackArtwork(null, null)
             stage.artwork = null
             stage.track = null
             stage.playing = false
@@ -916,15 +1102,22 @@ class DesktopApp(data: File, helper: File, private val launchFiles: List<File>) 
 
     private fun toggleCover() {
         if (track == null || mini) return
-        change { it.copy(fullCover = !it.fullCover) }
+        change { it.copy(fullCover = !it.fullCover, showCoverArt = true) }
     }
 
     fun applyAppearance() {
+        val previousMiniSize = stage.settings.miniSize
         stage.settings = settings.value
         UiMotion.reduced = stage.settings.reduceMotion
-        refreshPresentation()
-        if (!mini) frame.isAlwaysOnTop = settings.value.alwaysOnTop
+        UiMotion.frameInterval = stage.settings.frameInterval
+        sliderTimer.delay = maxOf(55, stage.settings.frameInterval)
+        transport()
+        updateWindowPin()
+        chrome.refresh()
+        if (mini && previousMiniSize != settings.value.miniSize) resizeMini(frame.bounds)
         ready?.let(::showReady)
+        responsiveChrome()
+        stage.revalidate()
         stage.wake()
     }
 
@@ -939,45 +1132,73 @@ class DesktopApp(data: File, helper: File, private val launchFiles: List<File>) 
     }
 
     private fun toggleMini() {
-        if (maximizedBounds != null) fullscreen()
+        if (inFullscreen) fullscreen()
         if (!mini) {
+            trackWindowBounds()
             restoreMaximized = chrome.maximized
+            if (chrome.maximized) chrome.toggleMaximized()
+            val origin = frame.bounds
+            mini = true
+            frame.extendedState = Frame.NORMAL
+            frame.minimumSize = Dimension(300, 220)
+            resizeMini(origin)
+        } else {
+            frame.extendedState = Frame.NORMAL
+            frame.minimumSize = Dimension(300, 250)
+            frame.bounds = restoreWindowBounds(regularBounds, workArea(frame.graphicsConfiguration))
+            mini = false
+            chrome.refresh()
             if (restoreMaximized) chrome.toggleMaximized()
         }
-        mini = !mini
         stage.mini = mini
         stage.resetScroll()
         compact.symbol = if (mini) "expand" else "mini"
         val label = if (mini) "Restore window (Ctrl+M)" else "Mini player (Ctrl+M)"
         compact.toolTipText = label
         compact.accessibleContext.accessibleName = label
-        frame.isAlwaysOnTop = mini || settings.value.alwaysOnTop
-        frame.minimumSize = if (mini) Dimension(370, 230) else Dimension(430, 350)
-        if (mini) {
-            previousBounds = frame.bounds
-            frame.setSize(500, 305)
-        } else {
-            previousBounds?.let { frame.bounds = it }
-            if (restoreMaximized) chrome.toggleMaximized()
-        }
+        updateWindowPin()
         chrome.refresh()
         responsiveChrome()
     }
 
+    private fun updateWindowPin() {
+        frame.isAlwaysOnTop = with(settings.value) { if (mini) miniAlwaysOnTop else alwaysOnTop }
+    }
+
+    private fun resizeMini(origin: Rectangle) {
+        val size = settings.value.miniSize
+        frame.bounds = fitToWorkArea(Rectangle(origin.x, origin.y, size.width, size.height),
+            workArea(frame.graphicsConfiguration))
+    }
+
     private fun fullscreen() {
-        val saved = maximizedBounds
-        val device = frame.graphicsConfiguration.device
-        if (saved == null) {
-            maximizedBounds = frame.bounds
-            fullScreenDevice = device
+        if (!inFullscreen) {
+            val config = frame.graphicsConfiguration
+            val window = JWindow(frame, config).apply {
+                addWindowListener(object : WindowAdapter() {
+                    override fun windowClosing(e: WindowEvent) = fullscreen()
+                })
+            }
+            inFullscreen = true
             chrome.fullscreen = true
-            device.fullScreenWindow = frame
+            fullscreenWindow = window
+            frame.contentPane = JPanel()
+            window.contentPane = root
+            // Borderless fullscreen avoids native exclusive-mode surface changes with Java2D/JBR.
+            window.bounds = config.bounds
+            window.isVisible = true
+            window.validate()
+            stage.requestFocusInWindow()
         } else {
-            fullScreenDevice?.fullScreenWindow = null
-            fullScreenDevice = null
-            frame.bounds = saved
-            maximizedBounds = null
+            inFullscreen = false
             chrome.fullscreen = false
+            fullscreenWindow?.contentPane = JPanel()
+            fullscreenWindow?.dispose()
+            fullscreenWindow = null
+            frame.contentPane = root
+            frame.validate()
+            frame.toFront()
+            stage.requestFocusInWindow()
         }
         transport()
         responsiveChrome()
@@ -1000,15 +1221,39 @@ class DesktopApp(data: File, helper: File, private val launchFiles: List<File>) 
         })
         menu.choice("Choose source…", remote, symbol = "sources", action = ::chooseProvider)
         menu.choice("Reload lyrics", current != null, symbol = "sync") { lookup(refresh = true) }
+        menu.choice("Adjust timing offset", current != null, symbol = "sync", action = ::editTiming)
         menu.choice(if (settings.value.fullCover) "Show lyrics" else "Show cover", current != null && !mini, symbol = "lyrics") { toggleCover() }
+        menu.choice(if (settings.value.showCoverArt) "Hide cover art" else "Show cover art", symbol = "lyrics") {
+            change { it.copy(showCoverArt = !it.showCoverArt) }
+        }
         menu.addSeparator()
         menu.choice("Import for this play…", current != null, symbol = "folder") { chooseLyrics(false) }
         menu.choice("Save lyrics for this song…", current != null, symbol = "folder") { chooseLyrics(true) }
+        val export = match?.exportableLyrics()
+        menu.choice("Export current lyrics…", current != null && export != null, symbol = "external") {
+            if (current != null && export != null && displayedSelection === match) saveLyricsExport(current.title, export)
+        }
         menu.choice("Manage saved lyrics…", symbol = "lyrics", action = ::manageLyrics)
         menu.addSeparator()
+        val spotifyId = current?.let { settings.value.spotifyIds[it.key] ?: it.spotifyId ?: matchedSpotifyId }
+            ?.let(::spotifyTrackId)
+        if (spotifyId != null) menu.choice("Open track in Spotify", action = { openSpotifyTrack(spotifyId) })
         menu.choice("Set Spotify track ID…", remote, symbol = "settings", action = ::spotifyOverride)
         menu.choice("Generate word timings…", remote, symbol = "wave", action = ::modelSync)
-        menu.show(import, import.width - menu.preferredSize.width, -menu.preferredSize.height - 5)
+        if (stage.presentation) menu.show(import, import.width - menu.preferredSize.width, import.height + 5)
+        else menu.show(import, import.width - menu.preferredSize.width, -menu.preferredSize.height - 5)
+    }
+
+    private fun openSpotifyTrack(id: String) {
+        val opened = runCatching {
+            val desktop = Desktop.getDesktop()
+            try {
+                desktop.browse(java.net.URI("spotify:track:$id"))
+            } catch (_: java.io.IOException) {
+                desktop.browse(java.net.URI("https://open.spotify.com/track/$id"))
+            }
+        }
+        if (opened.isFailure) toast("Couldn't open Spotify.")
     }
 
     private fun spotifyOverride() {
@@ -1016,7 +1261,7 @@ class DesktopApp(data: File, helper: File, private val launchFiles: List<File>) 
         val value = sheets.input(frame, "Spotify track ID", "Paste a track ID or link. Leave blank to reset.",
             settings.value.spotifyIds[current.key].orEmpty())?.trim() ?: return
         val id = value.substringAfter("open.spotify.com/track/", value).substringBefore('?').substringBefore('#').substringAfterLast(':')
-        if (id.isNotBlank() && !id.matches(Regex("[A-Za-z0-9]{22}"))) {
+        if (id.isNotBlank() && spotifyTrackId(id) == null) {
             message("Enter a 22-character Spotify track ID or a valid track link.")
             return
         }
@@ -1120,14 +1365,22 @@ class DesktopApp(data: File, helper: File, private val launchFiles: List<File>) 
         val entry = saved.getOrNull(list.selectedIndex) ?: return
         if (result == 1) {
             val raw = engine.local.raw(entry.key) ?: return
-            val extension = if (raw.trimStart().startsWith("<")) "ttml" else if (raw.trimStart().startsWith("[")) "lrc" else "txt"
-            val file = chooseSave("lyrics.$extension") ?: return
-            runCatching { atomicText(file, raw) }.onFailure { message(it.message ?: "Couldn't export lyrics.") }
+            val export = savedLyricsExport(raw)
+            if (export == null) message("These lyrics cannot be exported.") else saveLyricsExport(entry.title, export)
         }
         if (result == 2 && sheets.confirm(owner, "Remove lyrics", "Remove the saved lyrics for ${entry.title}?", "Remove")) {
             engine.local.remove(entry.key)
             lookup()
         }
+    }
+
+    private fun saveLyricsExport(title: String, export: LyricsExport) {
+        val fileName = title.map { if (it.code < 32 || it in "<>:\"/\\|?*") '_' else it }
+            .joinToString("").take(120).trim().trimEnd('.').ifEmpty { "lyrics" }
+        val file = chooseSave("$fileName.${export.extension}", export.extension) ?: return
+        runCatching { atomicText(file, export.text) }
+            .onSuccess { toast("Lyrics exported.") }
+            .onFailure { message(it.message ?: "Couldn't export lyrics.") }
     }
 
     private fun editTiming() {
@@ -1144,9 +1397,11 @@ class DesktopApp(data: File, helper: File, private val launchFiles: List<File>) 
         }
     }
 
-    fun chooseSave(name: String): File? {
+    fun chooseSave(name: String, defaultExtension: String? = null): File? {
         val owner = dialogOwner
-        val file = pickFiles(owner, "Save file", suggestedName = name).firstOrNull() ?: return null
+        val chosen = pickFiles(owner, "Save file", suggestedName = name).firstOrNull() ?: return null
+        val file = if (defaultExtension != null && chosen.extension.isEmpty())
+            chosen.resolveSibling("${chosen.name}.$defaultExtension") else chosen
         return file.takeIf { !it.exists() || sheets.confirm(owner, "Replace file", "Replace this file?", "Replace") }
     }
 
